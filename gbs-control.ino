@@ -1068,6 +1068,118 @@ void setAdcParametersGainAndOffset()
     GBS::ADC_BGCTRL::write(0x7B);
 }
 
+// Scaling RGB/HV sources are scaled with one of the 15 kHz or 31 kHz base presets. Line-count
+// classes: 1 = 240p-like (seen 277 lines in "512x512 interlaced (emucrt)"), 2 = 288p-like (seen
+// 369 lines in MDA mode), 3 = 31 kHz (380-535 lines).
+uint8_t rgbhvUpscaleLineClass(uint16_t sourceLines)
+{
+    if (sourceLines < 280) {
+        return 1;
+    }
+    if (sourceLines < 380) {
+        return 2;
+    }
+    return 3;
+}
+
+// Base preset (videoStandardInput) for scaling an RGB/HV source: 1 or 2 for 15 kHz sources, 4 for
+// 31 kHz sources at about 50 Hz ("PAL EDTV"), 3 for other 31 kHz sources.
+uint8_t rgbhvUpscaleBaseMode(uint16_t sourceLines, float sourceRate)
+{
+    uint8_t lineClass = rgbhvUpscaleLineClass(sourceLines);
+    if (lineClass < 3) {
+        return lineClass;
+    }
+    if (sourceRate > 44.0f && sourceRate < 53.8f) {
+        return 4;
+    }
+    return 3;
+}
+
+void setRgbhvUpscaleVPosition();
+
+// Loads the preset for scaling an RGB/HV source and applies the RGB/HV specific settings.
+// baseMode: 1-4 from rgbhvUpscaleBaseMode(), or 14 for the user's saved VGA upscale preset.
+// Leaves rto->videoStandardInput at 14 (scaling RGB/HV).
+void applyRgbhvUpscalePreset(uint8_t baseMode)
+{
+    if (uopt->presetPreference == 10) {
+        uopt->presetPreference = Output960P; // fix presetPreference which can be "bypass"
+    }
+
+    rto->videoStandardInput = baseMode;
+    applyPresets(baseMode);
+
+    GBS::GBS_OPTION_SCALING_RGBHV::write(1);
+    GBS::IF_INI_ST::write(16);   // fixes pal(at least) interlace
+    GBS::SP_SOG_P_ATO::write(1); // 5_20 1 auto SOG polarity (now "hpw" should never be close to "ht")
+
+    GBS::SP_SDCS_VSST_REG_L::write(2); // 5_3f
+    GBS::SP_SDCS_VSSP_REG_L::write(0); // 5_40
+
+    rto->coastPositionIsSet = rto->clampPositionIsSet = 0;
+    rto->videoStandardInput = 14;
+
+    if (GBS::PLLAD_ICP::read() >= 6) {
+        GBS::PLLAD_ICP::write(5); // reduce charge pump current for more general use
+        latchPLLAD();
+        delay(40);
+    }
+
+    updateSpDynamic(1);
+    if (rto->syncTypeCsync == false) {
+        GBS::SP_SOG_MODE::write(0);
+        GBS::SP_CLAMP_MANUAL::write(1);
+        GBS::SP_NO_COAST_REG::write(1);
+    } else {
+        GBS::SP_SOG_MODE::write(1);
+        GBS::SP_H_CST_ST::write(0x10); // 5_4d  // set some default values
+        GBS::SP_H_CST_SP::write(0x80); // will be updated later
+        GBS::SP_H_PROTECT::write(1);   // some modes require this (or invert SOG)
+    }
+    delay(300);
+
+    if (rto->extClockGenDetected) {
+        // switch to ext clock
+        if (!rto->outModeHdBypass) {
+            if (GBS::PLL648_CONTROL_01::read() != 0x35 && GBS::PLL648_CONTROL_01::read() != 0x75) {
+                // first store original in an option byte in 1_2D
+                GBS::GBS_PRESET_DISPLAY_CLOCK::write(GBS::PLL648_CONTROL_01::read());
+                // enable and switch input
+                Si.enable(0);
+                delayMicroseconds(800);
+                GBS::PLL648_CONTROL_01::write(0x75);
+            }
+        }
+        // sync clocks now
+        externalClockGenSyncInOutRate();
+    }
+
+    if (baseMode == 3 || baseMode == 4) {
+        // base preset was "3" / no line doubling
+        // info: actually the position needs to be adjusted based on hor. freq or "h:" value (todo!)
+        GBS::IF_HB_ST2::write(0x08);  // patches
+        GBS::IF_HB_SP2::write(0x68);  // image
+        GBS::IF_HBIN_SP::write(0x50); // position
+        if (rto->presetID == 0x05) {
+            GBS::IF_HB_ST2::write(0x480);
+            GBS::IF_HB_SP2::write(0x8E);
+        }
+
+        float sfr = getSourceFieldRate(0);
+        if (sfr >= 69.0) {
+            SerialM.println("source >= 70Hz");
+            // increase vscale; vscale -= 57 seems to hit magic factor often
+            // 512 + 57 = 569 + 57 = 626 + 57 = 683
+            GBS::VDS_VSCALE::write(GBS::VDS_VSCALE::read() - 57);
+
+        } else {
+            // 50/60Hz, presumably
+            setRgbhvUpscaleVPosition();
+        }
+    }
+}
+
 // Vertical position for scaling RGB/HV 50/60 Hz sources of 380 to 535 lines (VESA 640x480 and the
 // like), which reuse the 480p/576p presets. Raising IF_VB_SP moves the picture up by one source line.
 // 60 Hz presets: it used to be 8, which put the picture ~15 source lines low in every output
@@ -6593,7 +6705,6 @@ void runSyncWatcher()
         static uint16_t RGBHVNoSyncCounter = 0;
 
         if (uopt->preferScalingRgbhv && rto->continousStableCounter >= 2) {
-            boolean needPostAdjust = 0;
             static uint16_t activePresetLineCount = 0;
             // is the source in range for scaling RGBHV and is it currently in mode 15?
             uint16 sourceLines = GBS::STATUS_SYNC_PROC_VTOTAL::read(); // if sourceLines = 0, might be in some reset state
@@ -6641,114 +6752,19 @@ void runSyncWatcher()
                     if (uopt->presetPreference == 2 && vgaUpscalePresetExists()) {
                         rto->videoStandardInput = 14;
                     } else {
-                        if (sourceLines < 280) {
-                            // this is "NTSC like?" check, seen 277 lines in "512x512 interlaced (emucrt)"
-                            rto->videoStandardInput = 1;
-                        } else if (sourceLines < 380) {
-                            // this is "PAL like?" check, seen vt:369 (MDA mode)
-                            rto->videoStandardInput = 2;
-                        } else if (sourceRate > 44.0f && sourceRate < 53.8f) {
-                            // not low res but PAL = "EDTV"
-                            rto->videoStandardInput = 4;
-                            needPostAdjust = 1;
-                        } else { // sourceRate > 53.8f
-                            // "60Hz EDTV"
-                            rto->videoStandardInput = 3;
-                            needPostAdjust = 1;
-                        }
-                    }
-
-                    if (uopt->presetPreference == 10) {
-                        uopt->presetPreference = Output960P; // fix presetPreference which can be "bypass"
+                        rto->videoStandardInput = rgbhvUpscaleBaseMode(sourceLines, sourceRate);
                     }
 
                     activePresetLineCount = sourceLines;
-                    applyPresets(rto->videoStandardInput);
-
-                    GBS::GBS_OPTION_SCALING_RGBHV::write(1);
-                    GBS::IF_INI_ST::write(16);   // fixes pal(at least) interlace
-                    GBS::SP_SOG_P_ATO::write(1); // 5_20 1 auto SOG polarity (now "hpw" should never be close to "ht")
-
-                    GBS::SP_SDCS_VSST_REG_L::write(2); // 5_3f
-                    GBS::SP_SDCS_VSSP_REG_L::write(0); // 5_40
-
-                    rto->coastPositionIsSet = rto->clampPositionIsSet = 0;
-                    rto->videoStandardInput = 14;
-
-                    if (GBS::PLLAD_ICP::read() >= 6) {
-                        GBS::PLLAD_ICP::write(5); // reduce charge pump current for more general use
-                        latchPLLAD();
-                        delay(40);
-                    }
-
-                    updateSpDynamic(1);
-                    if (rto->syncTypeCsync == false) {
-                        GBS::SP_SOG_MODE::write(0);
-                        GBS::SP_CLAMP_MANUAL::write(1);
-                        GBS::SP_NO_COAST_REG::write(1);
-                    } else {
-                        GBS::SP_SOG_MODE::write(1);
-                        GBS::SP_H_CST_ST::write(0x10); // 5_4d  // set some default values
-                        GBS::SP_H_CST_SP::write(0x80); // will be updated later
-                        GBS::SP_H_PROTECT::write(1);   // some modes require this (or invert SOG)
-                    }
-                    delay(300);
-
-                    if (rto->extClockGenDetected) {
-                        // switch to ext clock
-                        if (!rto->outModeHdBypass) {
-                            if (GBS::PLL648_CONTROL_01::read() != 0x35 && GBS::PLL648_CONTROL_01::read() != 0x75) {
-                                // first store original in an option byte in 1_2D
-                                GBS::GBS_PRESET_DISPLAY_CLOCK::write(GBS::PLL648_CONTROL_01::read());
-                                // enable and switch input
-                                Si.enable(0);
-                                delayMicroseconds(800);
-                                GBS::PLL648_CONTROL_01::write(0x75);
-                            }
-                        }
-                        // sync clocks now
-                        externalClockGenSyncInOutRate();
-                    }
-
-                    // note: this is all duplicated below. unify!
-                    if (needPostAdjust) {
-                        // base preset was "3" / no line doubling
-                        // info: actually the position needs to be adjusted based on hor. freq or "h:" value (todo!)
-                        GBS::IF_HB_ST2::write(0x08);  // patches
-                        GBS::IF_HB_SP2::write(0x68);  // image
-                        GBS::IF_HBIN_SP::write(0x50); // position
-                        if (rto->presetID == 0x05) {
-                            GBS::IF_HB_ST2::write(0x480);
-                            GBS::IF_HB_SP2::write(0x8E);
-                        }
-
-                        float sfr = getSourceFieldRate(0);
-                        if (sfr >= 69.0) {
-                            SerialM.println("source >= 70Hz");
-                            // increase vscale; vscale -= 57 seems to hit magic factor often
-                            // 512 + 57 = 569 + 57 = 626 + 57 = 683
-                            GBS::VDS_VSCALE::write(GBS::VDS_VSCALE::read() - 57);
-
-                        } else {
-                            // 50/60Hz, presumably
-                            setRgbhvUpscaleVPosition();
-                        }
-                    }
+                    applyRgbhvUpscalePreset(rto->videoStandardInput);
                 }
             }
             // if currently in scaling RGB/HV, check for "SD" < > "EDTV" style source changes
             else if ((sourceLines <= 535 && sourceLines != 0) && rto->videoStandardInput == 14) {
                 // todo: custom presets?
-                if (sourceLines < 280 && activePresetLineCount > 280) {
-                    rto->videoStandardInput = 1;
-                } else if (sourceLines < 380 && activePresetLineCount > 380) {
-                    rto->videoStandardInput = 2;
-                } else if (sourceLines > 380 && activePresetLineCount < 380) {
-                    rto->videoStandardInput = 3;
-                    needPostAdjust = 1;
-                }
-
-                if (rto->videoStandardInput != 14) {
+                // Re-select the base preset when the source moves to another line-count class
+                // (15 kHz 240p-like, 15 kHz 288p-like, 31 kHz).
+                if (rgbhvUpscaleLineClass(sourceLines) != rgbhvUpscaleLineClass(activePresetLineCount)) {
                     // check thoroughly first
                     uint16_t firstDetectedSourceLines = sourceLines;
                     boolean moveOn = 1;
@@ -6762,92 +6778,15 @@ void runSyncWatcher()
                     }
 
                     if (moveOn) {
-                        // need to change presets
-                        if (rto->videoStandardInput <= 2) {
+                        float sourceRate = (sourceLines >= 380) ? getSourceFieldRate(1) : 0.0f;
+                        uint8_t baseMode = rgbhvUpscaleBaseMode(sourceLines, sourceRate);
+                        if (baseMode <= 2) {
                             SerialM.println(F(" RGB/HV upscale mode base 15kHz"));
                         } else {
                             SerialM.println(F(" RGB/HV upscale mode base 31kHz"));
                         }
-
-                        if (uopt->presetPreference == 10) {
-                            uopt->presetPreference = Output960P; // fix presetPreference which can be "bypass"
-                        }
-
                         activePresetLineCount = sourceLines;
-                        applyPresets(rto->videoStandardInput);
-
-                        GBS::GBS_OPTION_SCALING_RGBHV::write(1);
-                        GBS::IF_INI_ST::write(16);   // fixes pal(at least) interlace
-                        GBS::SP_SOG_P_ATO::write(1); // 5_20 1 auto SOG polarity
-
-                        // adjust vposition
-                        GBS::SP_SDCS_VSST_REG_L::write(2); // 5_3f
-                        GBS::SP_SDCS_VSSP_REG_L::write(0); // 5_40
-
-                        rto->coastPositionIsSet = rto->clampPositionIsSet = 0;
-                        rto->videoStandardInput = 14;
-
-                        if (GBS::PLLAD_ICP::read() >= 6) {
-                            GBS::PLLAD_ICP::write(5); // reduce charge pump current for more general use
-                            latchPLLAD();
-                        }
-
-                        updateSpDynamic(1);
-                        if (rto->syncTypeCsync == false) {
-                            GBS::SP_SOG_MODE::write(0);
-                            GBS::SP_CLAMP_MANUAL::write(1);
-                            GBS::SP_NO_COAST_REG::write(1);
-                        } else {
-                            GBS::SP_SOG_MODE::write(1);
-                            GBS::SP_H_CST_ST::write(0x10); // 5_4d  // set some default values
-                            GBS::SP_H_CST_SP::write(0x80); // will be updated later
-                            GBS::SP_H_PROTECT::write(1);   // some modes require this (or invert SOG)
-                        }
-                        delay(300);
-
-                        if (rto->extClockGenDetected) {
-                            // switch to ext clock
-                            if (!rto->outModeHdBypass) {
-                                if (GBS::PLL648_CONTROL_01::read() != 0x35 && GBS::PLL648_CONTROL_01::read() != 0x75) {
-                                    // first store original in an option byte in 1_2D
-                                    GBS::GBS_PRESET_DISPLAY_CLOCK::write(GBS::PLL648_CONTROL_01::read());
-                                    // enable and switch input
-                                    Si.enable(0);
-                                    delayMicroseconds(800);
-                                    GBS::PLL648_CONTROL_01::write(0x75);
-                                }
-                            }
-                            // sync clocks now
-                            externalClockGenSyncInOutRate();
-                        }
-
-                        // note: this is all duplicated above. unify!
-                        if (needPostAdjust) {
-                            // base preset was "3" / no line doubling
-                            // info: actually the position needs to be adjusted based on hor. freq or "h:" value (todo!)
-                            GBS::IF_HB_ST2::write(0x08);  // patches
-                            GBS::IF_HB_SP2::write(0x68);  // image
-                            GBS::IF_HBIN_SP::write(0x50); // position
-                            if (rto->presetID == 0x05) {
-                                GBS::IF_HB_ST2::write(0x480);
-                                GBS::IF_HB_SP2::write(0x8E);
-                            }
-
-                            float sfr = getSourceFieldRate(0);
-                            if (sfr >= 69.0) {
-                                SerialM.println("source >= 70Hz");
-                                // increase vscale; vscale -= 57 seems to hit magic factor often
-                                // 512 + 57 = 569 + 57 = 626 + 57 = 683
-                                GBS::VDS_VSCALE::write(GBS::VDS_VSCALE::read() - 57);
-
-                            } else {
-                                // 50/60Hz, presumably
-                                setRgbhvUpscaleVPosition();
-                            }
-                        }
-                    } else {
-                        // was unstable, undo videoStandardInput change
-                        rto->videoStandardInput = 14;
+                        applyRgbhvUpscalePreset(baseMode);
                     }
                 }
             }
