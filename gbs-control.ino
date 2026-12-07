@@ -1068,6 +1068,31 @@ void setAdcParametersGainAndOffset()
     GBS::ADC_BGCTRL::write(0x7B);
 }
 
+// Vertical position for scaling RGB/HV 50/60 Hz sources of 380 to 535 lines (VESA 640x480 and the
+// like), which reuse the 480p/576p presets. Raising IF_VB_SP moves the picture up by one source line.
+// 60 Hz presets: it used to be 8, which put the picture ~15 source lines low in every output
+// resolution (30 lines at 1280x960, with the bottom of the picture cut off). 23 puts the first active
+// line of VESA 640x480 (35 lines after VSync) on the first output line. 1920x1080 scales by 2.25 and
+// needs 2 lines more to fit the whole picture; 720x480 one line less to keep the top line out of
+// the blanking.
+// 50 Hz presets (presetID 0x1x) show the 480 source lines in a taller frame; 8 centres them at
+// 1280x1024 and leaves the whole picture visible in the others.
+void setRgbhvUpscaleVPosition()
+{
+    uint16_t stop;
+    if (rto->presetID >= 0x10) {
+        stop = 8;
+    } else if (rto->presetID == 0x05) { // 1920x1080
+        stop = 25;
+    } else if (rto->presetID == 0x04) { // 720x480
+        stop = 22;
+    } else {
+        stop = 23;
+    }
+    GBS::IF_VB_SP::write(stop);
+    GBS::IF_VB_ST::write(stop - 2);
+}
+
 // Places the HDBypass VSync for H/V sync passthrough so the picture keeps the source's vertical
 // position. HDBypass counts half-lines from a point about 6 lines after the source's VSync, so the
 // section's VS at 2..7 came out ~6 lines late (picture too high, measured against the source
@@ -6706,9 +6731,7 @@ void runSyncWatcher()
 
                         } else {
                             // 50/60Hz, presumably
-                            // adjust vposition
-                            GBS::IF_VB_SP::write(8);
-                            GBS::IF_VB_ST::write(6);
+                            setRgbhvUpscaleVPosition();
                         }
                     }
                 }
@@ -6819,9 +6842,7 @@ void runSyncWatcher()
 
                             } else {
                                 // 50/60Hz, presumably
-                                // adjust vposition
-                                GBS::IF_VB_SP::write(8);
-                                GBS::IF_VB_ST::write(6);
+                                setRgbhvUpscaleVPosition();
                             }
                         }
                     } else {
