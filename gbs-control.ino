@@ -91,6 +91,7 @@ volatile int oled_sub_pointer = 0;
 // See 3rdparty/WebSockets for unmodified source and license
 #include "src/WebSockets.h"
 #include "src/WebSocketsServer.h"
+#include "wslog.h"
 #endif
 
 // Optional:
@@ -152,7 +153,7 @@ const char *ap_ssid = ap_ssid_buf;
 #if ENABLE_WIFI
 AsyncWebServer server(80);
 DNSServer dnsServer;
-WebSocketsServer webSocket(81);
+GbsWebSocketsServer webSocket(81);
 //AsyncWebSocket webSocket("/ws");
 PersWiFiManager persWM(server, dnsServer);
 #endif
@@ -225,56 +226,40 @@ static uint8_t lastSegment = 0xFF; // GBS segment for direct access
 //uint8_t globalDelay; // used for dev / debug
 
 #if defined(ESP8266) && ENABLE_WIFI
-// Minimum free heap for mirroring log output to websocket clients; below it they are disconnected.
-// Was 20000, but PlatformIO builds idle at ~19-20 KB free, which dropped every client on the
-// first log line. Log writes are a few bytes; the status ping guard (14000) is unchanged.
-#define SERIAL_MIRROR_MIN_HEAP 16000
+// Log mirror: everything printed through SerialM goes to the serial port at once, and to websocket
+// clients in whole lines. Text collects in a fixed buffer that is sent when a line ends, when the
+// buffer fills, or (from handleWiFi) once a partial line has waited SERIAL_MIRROR_FLUSH_MS.
+// Sending a line per frame instead of a frame per print call cuts frame count and heap churn.
+// A client that has fallen behind (see wslog.h) has text skipped instead of being disconnected,
+// and gets a note saying how much it missed once it catches up.
+#define SERIAL_MIRROR_BUF_SIZE 256
+#define SERIAL_MIRROR_FLUSH_MS 50
 
-// serial mirror class for websocket logs
 class SerialMirror : public Stream
 {
+public:
     size_t write(const uint8_t *data, size_t size)
     {
-        if (ESP.getFreeHeap() > SERIAL_MIRROR_MIN_HEAP) {
-            webSocket.broadcastTXT(data, size);
-        } else {
-            webSocket.disconnect();
-        }
         Serial.write(data, size);
+        for (size_t i = 0; i < size; i++) {
+            put(data[i]);
+        }
         return size;
     }
 
     size_t write(const char *data, size_t size)
     {
-        if (ESP.getFreeHeap() > SERIAL_MIRROR_MIN_HEAP) {
-            webSocket.broadcastTXT(data, size);
-        } else {
-            webSocket.disconnect();
-        }
-        Serial.write(data, size);
-        return size;
+        return write((const uint8_t *)data, size);
     }
 
     size_t write(uint8_t data)
     {
-        if (ESP.getFreeHeap() > SERIAL_MIRROR_MIN_HEAP) {
-            webSocket.broadcastTXT(&data, 1);
-        } else {
-            webSocket.disconnect();
-        }
-        Serial.write(data);
-        return 1;
+        return write(&data, 1);
     }
 
     size_t write(char data)
     {
-        if (ESP.getFreeHeap() > SERIAL_MIRROR_MIN_HEAP) {
-            webSocket.broadcastTXT(&data, 1);
-        } else {
-            webSocket.disconnect();
-        }
-        Serial.write(data);
-        return 1;
+        return write((const uint8_t *)&data, 1);
     }
 
     int available()
@@ -290,6 +275,58 @@ class SerialMirror : public Stream
         return -1;
     }
     void flush() {}
+
+    // Sends a waiting partial line (e.g. progress characters) once it is old enough.
+    void service()
+    {
+        if (len > 0 && (millis() - firstAt) >= SERIAL_MIRROR_FLUSH_MS) {
+            send();
+        }
+    }
+
+private:
+    char buf[SERIAL_MIRROR_BUF_SIZE];
+    size_t len = 0;
+    unsigned long firstAt = 0;
+    uint32_t missed[WEBSOCKETS_SERVER_CLIENT_MAX] = {0};
+
+    void put(uint8_t c)
+    {
+        if (len == 0) {
+            firstAt = millis();
+        }
+        buf[len++] = (char)c;
+        if (c == '\n' || len == sizeof(buf)) {
+            send();
+        }
+    }
+
+    void send()
+    {
+        size_t n = len;
+        len = 0;
+        if (n == 0 || webSocket.guardHeap()) {
+            return;
+        }
+        for (uint8_t i = 0; i < WEBSOCKETS_SERVER_CLIENT_MAX; i++) {
+            int32_t queued = webSocket.queuedBytes(i);
+            if (queued < 0) {
+                missed[i] = 0; // slot empty; a new client starts clean
+                continue;
+            }
+            if (queued > WSLOG_CLIENT_BACKLOG_MAX) {
+                missed[i] += n;
+                continue;
+            }
+            if (missed[i] > 0) {
+                char note[56];
+                int k = snprintf(note, sizeof(note), "\n[log: %u bytes not sent, link too slow]\n", (unsigned)missed[i]);
+                webSocket.sendTXT(i, note, (size_t)k);
+                missed[i] = 0;
+            }
+            webSocket.sendTXT(i, buf, n);
+        }
+    }
 };
 
 SerialMirror SerialM;
@@ -7759,11 +7796,13 @@ void updateWebSocketData()
                 toSend[5] |= (1 << 2);
             }
 
-            // send ping and stats
-            if (ESP.getFreeHeap() > 14000) {
-                webSocket.broadcastTXT(toSend, MESSAGE_LEN);
-            } else {
-                webSocket.disconnect();
+            // send ping and stats, skipping clients that are behind (see wslog.h)
+            if (!webSocket.guardHeap()) {
+                for (uint8_t i = 0; i < WEBSOCKETS_SERVER_CLIENT_MAX; i++) {
+                    if (webSocket.canTake(i)) {
+                        webSocket.sendTXT(i, toSend, MESSAGE_LEN);
+                    }
+                }
             }
         }
     }
@@ -7776,6 +7815,7 @@ void handleWiFi(boolean instant)
         MDNS.update();
         persWM.handleWiFi(); // if connected, returns instantly. otherwise it reconnects or opens AP
         dnsServer.processNextRequest();
+        SerialM.service(); // send a waiting partial log line
 
         if ((millis() - lastTimePing) > 953) { // slightly odd value so not everything happens at once
             webSocket.broadcastPing();
@@ -9969,6 +10009,16 @@ void startWebserver()
 
     server.begin();    // Webserver for the site
     webSocket.begin(); // Websocket for interaction
+    // Log websocket clients connecting and closing to the serial port (not SerialM: avoid writing
+    // to clients from inside the event handler). Connections lost at the TCP level, such as
+    // ESPAsyncTCP's 5 s ack timeout, free their slot without an event.
+    webSocket.onEvent([](uint8_t num, WStype_t type, uint8_t *, size_t) {
+        if (type == WStype_CONNECTED) {
+            Serial.printf("\n(WS): client %u connected from %s\n", num, webSocket.remoteIP(num).toString().c_str());
+        } else if (type == WStype_DISCONNECTED) {
+            Serial.printf("\n(WS): client %u disconnected (free heap %u)\n", num, ESP.getFreeHeap());
+        }
+    });
     yield();
 
 #ifdef HAVE_PINGER_LIBRARY
