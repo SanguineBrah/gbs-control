@@ -31,6 +31,7 @@
 
 static inline void writeBytes(uint8_t slaveRegister, uint8_t *values, uint8_t numValues);
 const uint8_t *loadPresetFromSPIFFS(byte forVideoMode);
+bool vgaUpscalePresetExists();
 
 SSD1306Wire display(0x3c, D2, D1); //inits I2C address & pins for OLED
 const int pin_clk = 14;            //D5 = GPIO14 (input of one direction for encoder)
@@ -6556,8 +6557,11 @@ void runSyncWatcher()
                     Serial.println(sourceRate);
 
                     // todo: this hack is hard to understand when looking at applypreset and mode is suddenly 1,2 or 3
-                    if (uopt->presetPreference == 2) {
-                        // custom preset defined, try to load (set mode = 14 here early)
+                    // Only go straight to mode 14 if a VGA upscale preset is actually saved. Without
+                    // one, loading falls back to the default 960p preset, and mode 14 would skip the
+                    // per-source setup in doPostPresetLoadSteps() (PLLAD post divider, oversampling),
+                    // leaving the PLL unable to lock on a 31 kHz source: the picture is shredded.
+                    if (uopt->presetPreference == 2 && vgaUpscalePresetExists()) {
                         rto->videoStandardInput = 14;
                     } else {
                         if (sourceLines < 280) {
@@ -10100,6 +10104,22 @@ void StrClear(char *str, uint16_t length)
     for (int i = 0; i < length; i++) {
         str[i] = 0;
     }
+}
+
+// True if a custom VGA upscale (RGBHV scaling) preset is saved in the selected slot.
+bool vgaUpscalePresetExists()
+{
+    File f = SPIFFS.open("/preferencesv2.txt", "r");
+    if (!f) {
+        return false;
+    }
+    f.seek(2, SeekSet); // third byte is the slot, as read by loadPresetFromSPIFFS()
+    int slot = f.read();
+    f.close();
+    if (slot < 0) {
+        return false;
+    }
+    return SPIFFS.exists("/preset_vga_upscale." + String((char)slot));
 }
 
 const uint8_t *loadPresetFromSPIFFS(byte forVideoMode)
