@@ -1068,6 +1068,23 @@ void setAdcParametersGainAndOffset()
     GBS::ADC_BGCTRL::write(0x7B);
 }
 
+// Reloads the output preset for the current source after an option that affects it changed.
+// Scaling RGB/HV (mode 14) has no video mode of its own for getVideoMode() to return, so loading
+// by video mode picked a preset of the wrong family (e.g. NTSC 1080p for a 50 Hz 288-line source);
+// hand it back to the sync watcher instead, as the output resolution commands do.
+void reapplyPresets()
+{
+    if (rto->videoStandardInput == 14) {
+        rto->videoStandardInput = 15;
+        return;
+    }
+    uint8_t videoMode = getVideoMode();
+    if (videoMode == 0 && GBS::STATUS_SYNC_PROC_HSACT::read()) {
+        videoMode = rto->videoStandardInput; // last known good as fallback
+    }
+    applyPresets(videoMode);
+}
+
 // Scaling RGB/HV sources are scaled with one of the 15 kHz or 31 kHz base presets. Line-count
 // classes: 1 = 240p-like (seen 277 lines in "512x512 interlaced (emucrt)"), 2 = 288p-like (seen
 // 369 lines in MDA mode), 3 = 31 kHz (380-535 lines).
@@ -7187,7 +7204,7 @@ void loadDefaultUserOptions()
     uopt->PalForce60 = 0;
     uopt->matchPresetSource = 1;             // #14
     uopt->wantStepResponse = 1;              // #15
-    uopt->wantFullHeight = 1;                // #16
+    uopt->wantFullHeight = 0;                // #16 off: 1920x1080 stays an integer 4x for 288p (on is 4.5x and crops)
     uopt->enableCalibrationADC = 1;          // #17
     uopt->scanlineStrength = 0x30;           // #18
     uopt->disableExternalClockGenerator = 0; // #19
@@ -8316,11 +8333,10 @@ void loop()
             case 'Z': {
                 uopt->matchPresetSource = !uopt->matchPresetSource;
                 saveUserPrefs();
-                uint8_t vidMode = getVideoMode();
                 if (uopt->presetPreference == 0 && GBS::GBS_PRESET_ID::read() == 0x11) {
-                    applyPresets(vidMode);
+                    reapplyPresets();
                 } else if (uopt->presetPreference == 4 && GBS::GBS_PRESET_ID::read() == 0x02) {
-                    applyPresets(vidMode);
+                    reapplyPresets();
                 }
             } break;
             case 'W':
@@ -9404,10 +9420,9 @@ void handleType2Command(char argument)
         case 'v': {
             uopt->wantFullHeight = !uopt->wantFullHeight;
             saveUserPrefs();
-            uint8_t vidMode = getVideoMode();
             if (uopt->presetPreference == 5) {
                 if (GBS::GBS_PRESET_ID::read() == 0x05 || GBS::GBS_PRESET_ID::read() == 0x15) {
-                    applyPresets(vidMode);
+                    reapplyPresets();
                 }
             }
         } break;
