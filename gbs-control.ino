@@ -1068,6 +1068,35 @@ void setAdcParametersGainAndOffset()
     GBS::ADC_BGCTRL::write(0x7B);
 }
 
+// Places the HDBypass VSync for H/V sync passthrough so the picture keeps the source's vertical
+// position. HDBypass counts half-lines from a point about 6 lines after the source's VSync, so the
+// section's VS at 2..7 came out ~6 lines late (picture too high, measured against the source
+// captured directly). The pulse has to sit 12 half-lines before the end of the frame instead,
+// which depends on the source's line count; this is re-checked by the sync watcher so a change of
+// source mode can't leave the pulse beyond the end of the frame (no VSync at all).
+void updateRgbhvBypassVSync()
+{
+    static uint16_t lastLines = 0;
+    if (rto->syncTypeCsync || rto->videoStandardInput != 15) {
+        return;
+    }
+    uint16_t lines = GBS::STATUS_SYNC_PROC_VTOTAL::read() + 1; // reads lines - 1
+    bool stable = (lines == lastLines);
+    lastLines = lines;
+    if (!stable || lines < 200 || lines > 1300) {
+        return; // wait for two equal, plausible readings
+    }
+    uint16_t halfLines = lines * 2;
+    uint16_t lo = halfLines - 10, hi = halfLines - 5; // same 5 half-line width as before
+    uint16_t st = GBS::HD_VS_ST::read(), sp = GBS::HD_VS_SP::read();
+    // keep the polarity: updateHVSyncEdge() encodes it in the order of ST and SP
+    uint16_t newSt = (st > sp) ? hi : lo, newSp = (st > sp) ? lo : hi;
+    if (st != newSt || sp != newSp) {
+        GBS::HD_VS_ST::write(newSt);
+        GBS::HD_VS_SP::write(newSp);
+    }
+}
+
 void updateHVSyncEdge()
 {
     static uint8_t printHS = 0, printVS = 0;
@@ -6881,6 +6910,7 @@ void runSyncWatcher()
             if (rto->videoStandardInput == 15) {
                 // start out by adjusting sync polarity, may reset sog unstable interrupt flag
                 updateHVSyncEdge();
+                updateRgbhvBypassVSync();
                 delay(100);
             }
 
