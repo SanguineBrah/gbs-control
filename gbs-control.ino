@@ -1184,7 +1184,9 @@ void applyRgbhvUpscalePreset(uint8_t baseMode)
         }
 
         float sfr = getSourceFieldRate(0);
-        if (sfr >= 69.0) {
+        if (sfr >= 69.0 && GBS::VDS_VSCALE::read() == 512 && integerHeight1080Active()) {
+            // keep the integer 2x of applyIntegerHeight1080()
+        } else if (sfr >= 69.0) {
             SerialM.println("source >= 70Hz");
             // increase vscale; vscale -= 57 seems to hit magic factor often
             // 512 + 57 = 569 + 57 = 626 + 57 = 683
@@ -3464,6 +3466,40 @@ uint32_t getPllRate()
 
 #define AUTO_GAIN_INIT 0x48
 
+// The NTSC 1920x1080 preset scales its 480 line-doubled lines by 2.25 (VDS_VSCALE 455) to fill
+// the screen: 4.5x for 240p sources, 2.25x for 480p. Unless Full Height is on, use an integer 2
+// (4x / 2x) instead and centre the 960 lines, with black borders above and below: no fractional
+// vertical scaling, nothing cropped. The 50 Hz (PAL) 1080p preset is already an integer 4x.
+// Only applies while VSCALE still has the preset's value, so the special cases that set their own
+// scale (24 kHz sources, 70 Hz VGA, custom presets) are left alone.
+bool integerHeight1080Active()
+{
+    return rto->presetID == 0x05 && !uopt->wantFullHeight && !rto->isCustomPreset;
+}
+
+void applyIntegerHeight1080()
+{
+    if (!integerHeight1080Active() || GBS::VDS_VSCALE::read() != 455) {
+        return;
+    }
+    const uint16_t pictureLines = 960; // 480 line-doubled lines x 2
+    uint16_t activeStart = GBS::VDS_DIS_VB_SP::read();
+    uint16_t activeEnd = GBS::VDS_DIS_VB_ST::read();
+    if (activeEnd <= activeStart + pictureLines) {
+        return;
+    }
+    uint16_t margin = (activeEnd - activeStart - pictureLines) / 2;
+
+    GBS::VDS_VSCALE::write(512);
+    // moving the memory read start down moves the picture down by as many output lines
+    GBS::VDS_VB_ST::write(GBS::VDS_VB_ST::read() + margin);
+    GBS::VDS_VB_SP::write(GBS::VDS_VB_SP::read() + margin);
+    // blank everything outside the picture (the display window opens one line before it)
+    GBS::VDS_DIS_VB_SP::write(activeStart + margin - 1);
+    GBS::VDS_DIS_VB_ST::write(activeStart + margin + pictureLines);
+    SerialM.println(F("integer height: 2x"));
+}
+
 void doPostPresetLoadSteps()
 {
     //unsigned long postLoadTimer = millis();
@@ -4224,6 +4260,8 @@ void doPostPresetLoadSteps()
     GBS::INTERRUPT_CONTROL_01::write(0xff); // enable interrupts
     GBS::INTERRUPT_CONTROL_00::write(0xff); // reset irq status
     GBS::INTERRUPT_CONTROL_00::write(0x00);
+
+    applyIntegerHeight1080();
 
     OutputComponentOrVGA();
 
