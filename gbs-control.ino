@@ -223,12 +223,17 @@ static uint8_t lastSegment = 0xFF; // GBS segment for direct access
 //uint8_t globalDelay; // used for dev / debug
 
 #if defined(ESP8266) && ENABLE_WIFI
+// Minimum free heap for mirroring log output to websocket clients; below it they are disconnected.
+// Was 20000, but PlatformIO builds idle at ~19-20 KB free, which dropped every client on the
+// first log line. Log writes are a few bytes; the status ping guard (14000) is unchanged.
+#define SERIAL_MIRROR_MIN_HEAP 16000
+
 // serial mirror class for websocket logs
 class SerialMirror : public Stream
 {
     size_t write(const uint8_t *data, size_t size)
     {
-        if (ESP.getFreeHeap() > 20000) {
+        if (ESP.getFreeHeap() > SERIAL_MIRROR_MIN_HEAP) {
             webSocket.broadcastTXT(data, size);
         } else {
             webSocket.disconnect();
@@ -239,7 +244,7 @@ class SerialMirror : public Stream
 
     size_t write(const char *data, size_t size)
     {
-        if (ESP.getFreeHeap() > 20000) {
+        if (ESP.getFreeHeap() > SERIAL_MIRROR_MIN_HEAP) {
             webSocket.broadcastTXT(data, size);
         } else {
             webSocket.disconnect();
@@ -250,7 +255,7 @@ class SerialMirror : public Stream
 
     size_t write(uint8_t data)
     {
-        if (ESP.getFreeHeap() > 20000) {
+        if (ESP.getFreeHeap() > SERIAL_MIRROR_MIN_HEAP) {
             webSocket.broadcastTXT(&data, 1);
         } else {
             webSocket.disconnect();
@@ -261,7 +266,7 @@ class SerialMirror : public Stream
 
     size_t write(char data)
     {
-        if (ESP.getFreeHeap() > 20000) {
+        if (ESP.getFreeHeap() > SERIAL_MIRROR_MIN_HEAP) {
             webSocket.broadcastTXT(&data, 1);
         } else {
             webSocket.disconnect();
