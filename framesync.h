@@ -64,6 +64,62 @@ namespace MeasurePeriod {
         detachInterrupt(DEBUG_IN_PIN);
         interrupts();
     }
+
+    // Longest wait for the first rising edge. Covers one period of the slowest signal measured
+    // here (a field rate in the low 20s of Hz).
+    constexpr uint32_t EDGE_WAIT_MS = 100;
+    // Longest time to spend measuring once edges are known to be present: two periods of that
+    // slowest signal, plus margin.
+    constexpr uint32_t MEASURE_MAX_MS = 150;
+
+    // Times one period of the signal on DEBUG_IN_PIN (rising edge to rising edge, in CPU cycles).
+    //
+    // The measurement itself busy-waits with WiFi in light sleep so nothing delays the edge ISRs.
+    // That starves WiFi for as long as it runs, so it must not run long: it used to spin up to
+    // ~0.5 s when no pulses arrived, which during input detection and the sync watcher's PLL rate
+    // checks repeated often enough to stall WiFi for most of the time.
+    //
+    // So first wait for any edge while yielding (that edge is discarded, so yielding costs no
+    // precision); only if one came, measure with the original tight wait, which then normally ends
+    // within two periods.
+    bool sample(uint32_t *periodStart, uint32_t *periodStop)
+    {
+        *periodStart = *periodStop = 0;
+
+        start();
+        uint32_t t0 = millis();
+        while (!armed) {
+            if (millis() - t0 >= EDGE_WAIT_MS) {
+                detachInterrupt(DEBUG_IN_PIN);
+                return false; // no pulses
+            }
+            delay(1);
+        }
+        detachInterrupt(DEBUG_IN_PIN);
+
+        yield();
+        ESP.wdtDisable();
+        start();
+        t0 = millis();
+        while (stopTime == 0 && millis() - t0 < MEASURE_MAX_MS) {
+            if (armed) {
+                armed = 0;
+                delay(7);
+                WiFi.setSleepMode(WIFI_LIGHT_SLEEP);
+            }
+        }
+        detachInterrupt(DEBUG_IN_PIN);
+        *periodStart = startTime;
+        *periodStop = stopTime;
+        ESP.wdtEnable(0);
+        WiFi.setSleepMode(WIFI_NONE_SLEEP);
+
+        if ((*periodStart >= *periodStop) || *periodStop == 0 || *periodStart == 0) {
+            // ESP.getCycleCount() overflow or no pulse, just fail this round
+            return false;
+        }
+        return true;
+    }
 }
 
 void setExternalClockGenFrequencySmooth(uint32_t freq) {
@@ -119,28 +175,7 @@ private:
     // Sample vsync start and stop times from debug pin.
     static bool vsyncOutputSample(uint32_t *start, uint32_t *stop)
     {
-        yield();
-        ESP.wdtDisable();
-        MeasurePeriod::start();
-
-        // typical: 300000 at 80MHz, 600000 at 160MHz
-        for (uint32_t i = 0; i < 3000000; i++) {
-            if (MeasurePeriod::armed) {
-                MeasurePeriod::armed = 0;
-                delay(7);
-                WiFi.setSleepMode(WIFI_LIGHT_SLEEP);
-            }
-            if (MeasurePeriod::stopTime > 0) {
-                break;
-            }
-        }
-        *start = MeasurePeriod::startTime;
-        *stop = MeasurePeriod::stopTime;
-        ESP.wdtEnable(0);
-        WiFi.setSleepMode(WIFI_NONE_SLEEP);
-
-        if ((*start >= *stop) || *stop == 0 || *start == 0) {
-            // ESP.getCycleCount() overflow oder no pulse, just fail this round
+        if (!MeasurePeriod::sample(start, stop)) {
             return false;
         }
 
@@ -367,32 +402,7 @@ public:
     // Sample vsync start and stop times from debug pin.
     static bool vsyncInputSample(uint32_t *start, uint32_t *stop)
     {
-        yield();
-        ESP.wdtDisable();
-        MeasurePeriod::start();
-
-        // typical: 300000 at 80MHz, 600000 at 160MHz
-        for (uint32_t i = 0; i < 3000000; i++) {
-            if (MeasurePeriod::armed) {
-                MeasurePeriod::armed = 0;
-                delay(7);
-                WiFi.setSleepMode(WIFI_LIGHT_SLEEP);
-            }
-            if (MeasurePeriod::stopTime > 0) {
-                break;
-            }
-        }
-        *start = MeasurePeriod::startTime;
-        *stop = MeasurePeriod::stopTime;
-        ESP.wdtEnable(0);
-        WiFi.setSleepMode(WIFI_NONE_SLEEP);
-
-        if ((*start >= *stop) || *stop == 0 || *start == 0) {
-            // ESP.getCycleCount() overflow oder no pulse, just fail this round
-            return false;
-        }
-
-        return true;
+        return MeasurePeriod::sample(start, stop);
     }
 
     // Perform vsync phase locking.  This is accomplished by measuring
