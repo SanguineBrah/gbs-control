@@ -123,7 +123,7 @@ Si5351mcu Si;
 
 #define THIS_DEVICE_MASTER
 #ifdef THIS_DEVICE_MASTER
-const char *ap_ssid = "gbscontrol";
+#define AP_SSID_BASE "gbscontrol"
 const char *ap_password = "qqqqqqqq";
 // change device_hostname_full and device_hostname_partial to rename the device
 // (allows 2 or more on the same network)
@@ -131,21 +131,23 @@ const char *ap_password = "qqqqqqqq";
 const char *device_hostname_full = "gbscontrol.local";
 const char *device_hostname_partial = "gbscontrol"; // for MDNS
 //
-static const char ap_info_string[] PROGMEM =
-    "(WiFi): AP mode (SSID: gbscontrol, pass 'qqqqqqqq'): Access 'gbscontrol.local' in your browser";
 static const char st_info_string[] PROGMEM =
     "(WiFi): Access 'http://gbscontrol:80' or 'http://gbscontrol.local' (or device IP) in your browser";
 #else
-const char *ap_ssid = "gbsslave";
+#define AP_SSID_BASE "gbsslave"
 const char *ap_password = "qqqqqqqq";
 const char *device_hostname_full = "gbsslave.local";
 const char *device_hostname_partial = "gbsslave"; // for MDNS
 //
-static const char ap_info_string[] PROGMEM =
-    "(WiFi): AP mode (SSID: gbsslave, pass 'qqqqqqqq'): Access 'gbsslave.local' in your browser";
 static const char st_info_string[] PROGMEM =
     "(WiFi): Access 'http://gbsslave:80' or 'http://gbsslave.local' (or device IP) in your browser";
 #endif
+// AP mode SSID: base name plus the last 2 bytes of this board's soft-AP MAC (e.g. "gbscontrol-3F7A"),
+// so several boards in hotspot mode in one place (meetups) don't all advertise the same network.
+// Filled in by initApSsid() (defined next to startWebserver(); a function defined here, ahead of all
+// others, would become the .ino prototype insertion point); until then it is the plain base name.
+static char ap_ssid_buf[24] = AP_SSID_BASE;
+const char *ap_ssid = ap_ssid_buf;
 
 #if ENABLE_WIFI
 AsyncWebServer server(80);
@@ -7472,7 +7474,8 @@ void setup()
     if (WiFi.status() == WL_CONNECTED) {
         // nothing
     } else if (WiFi.SSID().length() == 0) {
-        SerialM.println(FPSTR(ap_info_string));
+        SerialM.printf("(WiFi): AP mode (SSID: %s, pass '%s'): Access '%s' or http://192.168.4.1 in your browser\n",
+                       ap_ssid, ap_password, device_hostname_full);
     } else {
         SerialM.println(F("(WiFi): still connecting.."));
         WiFi.reconnect(); // only valid for station class (ok here)
@@ -9565,8 +9568,18 @@ void handleType2Command(char argument)
 #if ENABLE_WIFI
 WiFiEventHandler disconnectedEventHandler;
 
+void initApSsid()
+{
+    uint8_t mac[6] = {0};
+    WiFi.softAPmacAddress(mac);
+    snprintf(ap_ssid_buf, sizeof(ap_ssid_buf), AP_SSID_BASE "-%02X%02X", mac[4], mac[5]);
+}
+
 void startWebserver()
 {
+    initApSsid();
+    SerialM.print(F("(WiFi): AP mode SSID for this board: "));
+    SerialM.println(ap_ssid);
     persWM.setApCredentials(ap_ssid, ap_password);
     persWM.onConnect([]() {
         SerialM.print(F("(WiFi): STA mode connected; IP: "));
@@ -9579,7 +9592,8 @@ void startWebserver()
         SerialM.println(FPSTR(st_info_string));
     });
     persWM.onAp([]() {
-        SerialM.println(FPSTR(ap_info_string));
+        SerialM.printf("(WiFi): AP mode (SSID: %s, pass '%s'): Access '%s' or http://192.168.4.1 in your browser\n",
+                       ap_ssid, ap_password, device_hostname_full);
         // add mdns announce here as well?
     });
 
@@ -9901,7 +9915,9 @@ void startWebserver()
 
     server.on("/wifi/status", HTTP_GET, [](AsyncWebServerRequest *request) {
         WiFiMode_t wifiMode = WiFi.getMode();
-        request->send(200, "application/json", wifiMode == WIFI_AP ? "{\"mode\":\"ap\"}" : "{\"mode\":\"sta\",\"ssid\":\"" + WiFi.SSID() + "\"}");
+        // apSsid: the hotspot name this board uses in AP mode (unique per board)
+        String apField = String(",\"apSsid\":\"") + ap_ssid + "\"}";
+        request->send(200, "application/json", wifiMode == WIFI_AP ? String("{\"mode\":\"ap\"") + apField : "{\"mode\":\"sta\",\"ssid\":\"" + WiFi.SSID() + "\"" + apField);
     });
 
     server.on("/gbs/restore-filters", HTTP_GET, [](AsyncWebServerRequest *request) {
