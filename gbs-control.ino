@@ -5366,6 +5366,9 @@ void setOutModeHdBypass(bool regsInitialized)
     SerialM.println(F("pass-through on"));
 }
 
+// HDBypass HSync delay for RGB passthrough, in PLLAD clocks (see bypassModeSwitch_RGBHV)
+#define RGBHV_BYPASS_HS_DELAY 26
+
 void bypassModeSwitch_RGBHV()
 {
     if (!rto->boardHasPower) {
@@ -5377,6 +5380,13 @@ void bypassModeSwitch_RGBHV()
     GBS::PAD_SYNC_OUT_ENZ::write(1); // disable sync out
 
     loadHdBypassSection();
+    // The video reaches the DAC about 26 PLLAD clocks after HDBypass regenerates HSync, so with
+    // the section's HS at 0..0x7C the picture came out ~11 px right of where the source put it
+    // (640x480, measured against the source captured directly). Delay the HS pulse to match.
+    // PLLAD_MD is fixed at 1856 here, so the delay in clocks is the same for every source mode.
+    // (updateHVSyncEdge() later swaps ST/SP for active-low sync; the pulse position is kept.)
+    GBS::HD_HS_ST::write(RGBHV_BYPASS_HS_DELAY);        // 1_3F
+    GBS::HD_HS_SP::write(RGBHV_BYPASS_HS_DELAY + 0x7C); // 1_41
     externalClockGenResetClock();
     FrameSync::cleanup();
     GBS::ADC_UNUSED_62::write(0x00); // clear debug view
