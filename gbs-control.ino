@@ -3278,7 +3278,20 @@ uint32_t getPllRate()
     GBS::PAD_BOUT_EN::write(1); // enable output to pin for test
     yield();                    // BOUT signal and wifi
     delayMicroseconds(200);
-    uint32_t ticks = FrameSync::getPulseTicks();
+    // The signal is the line rate divided by 16 from a counter that restarts each frame, so one
+    // period per frame is short (525 lines = 32 * 16 + 13: 13 lines). A single period landing on
+    // it read 2421 instead of 1967 at 31.5 kHz, which made the sync watcher flip the H-PLL state
+    // (and rewrite the PLLAD settings) every second in RGB passthrough.
+    // The frame boundary only ever shortens a period, so take the longest of three readings.
+    // A median isn't enough: each reading takes ~8 ms, so readings one frame apart can both land
+    // on the boundary. A reading over 1.5x the median would be a missed edge: use the median then.
+    uint32_t t[3];
+    for (uint8_t i = 0; i < 3; i++) {
+        t[i] = FrameSync::getPulseTicks();
+    }
+    uint32_t median = max(min(t[0], t[1]), min(max(t[0], t[1]), t[2]));
+    uint32_t longest = max(max(t[0], t[1]), t[2]);
+    uint32_t ticks = (longest > median + median / 2) ? median : longest;
 
     // restore
     GBS::PAD_BOUT_EN::write(debugPinBackup);
