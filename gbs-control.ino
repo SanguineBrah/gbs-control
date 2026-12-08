@@ -1121,6 +1121,8 @@ void updateLineFilter();
 // base preset family (videoStandardInput 1-4) of the active RGB/HV upscale; mode 14 hides it
 uint8_t rgbhvUpscaleBase = 0;
 bool rgbhvUpscaleLoading = false; // applyPresets() for an RGB/HV upscale is running
+// output lines per source line while a PAL 15 kHz placement (not the BBC's) is active, else 0
+static uint8_t pal15kLineStep = 0;
 
 // Loads the preset for scaling an RGB/HV source and applies the RGB/HV specific settings.
 // baseMode: 1-4 from rgbhvUpscaleBaseMode(), or 14 for the user's saved VGA upscale preset.
@@ -1182,7 +1184,7 @@ void applyRgbhvUpscalePreset(uint8_t baseMode)
         externalClockGenSyncInOutRate();
     }
 
-    if (baseMode == 2 && rto->presetID == 0x14) {
+    if (baseMode == 2 && rto->presetID == 0x14 && pal15kLineStep == 0) {
         // 768x576 shows a 288p source 2x, filling the frame exactly, but its preset puts the picture
         // 51 lines (25 source lines) high: the top is cut off and the bottom is empty. The other PAL
         // presets place it within 2 lines. Only checked with RGB/HV, so only corrected here.
@@ -3804,7 +3806,7 @@ bool isBbcMicroSource()
 // window around the picture (the presets' windows are sized for 288 lines and show leftover lines
 // from memory above and below it). With interlace sync (*TV ,0, and mode 7) the deinterlaced
 // picture comes out lower, by half or a whole source line depending on the BBC's field phase
-// (it changes with the mode, and the GBS can't tell which): bbcMicroFollowInterlace() moves it
+// (it changes with the mode, and the GBS can't tell which): placementFollowInterlace() moves it
 // up by 3/4 of a source line while the deinterlacer runs, so it is at most 1 output line off
 // (at 1280x1024, one line of an edge row's four). Progressive (*TV ,1) is exact. The
 // 1280x1024 preset's input formatter starts the frame after the BBC's first line: start it earlier.
@@ -3916,12 +3918,13 @@ bool bbcMicroPlaced()
 }
 
 // called as the motion adaptive deinterlacer turns on or off
-void bbcMicroFollowInterlace(bool deinterlacing)
+void placementFollowInterlace(bool deinterlacing)
 {
-    if (bbcMicroLineStep == 0 || deinterlacing == rto->motionAdaptiveDeinterlaceActive) {
+    uint8_t step = bbcMicroLineStep ? bbcMicroLineStep : pal15kLineStep;
+    if (step == 0 || deinterlacing == rto->motionAdaptiveDeinterlaceActive) {
         return;
     }
-    int16_t move = deinterlacing ? -bbcMicroLineStep : bbcMicroLineStep;
+    int16_t move = deinterlacing ? -step : step;
     GBS::VDS_VB_ST::write(GBS::VDS_VB_ST::read() + move);
     GBS::VDS_VB_SP::write(GBS::VDS_VB_SP::read() + move);
 }
@@ -3981,12 +3984,79 @@ void applyBbcMicroPlacement()
         bbcMicroLineStep = p.scale * 3 / 4;
         if (rto->motionAdaptiveDeinterlaceActive) {
             rto->motionAdaptiveDeinterlaceActive = false; // placed for progressive: follow it now
-            bbcMicroFollowInterlace(true);
+            placementFollowInterlace(true);
             rto->motionAdaptiveDeinterlaceActive = true;
         }
         SerialM.println(F("BBC Micro: picture centred"));
         return;
     }
+}
+
+// Other PAL 15 kHz RGB sources (the Amiga): all 288 lines that can
+// carry a picture (an Amiga's overscan reaches from line 26 to 312 of its frame) are shown whole and
+// centred, at an integer scale: 3x at 1280x1024 and 1920x1080, where the presets' 4x crops the top
+// and bottom of the overscan, and 2x at 1280x720 and 768x576. The display window is closed around
+// those lines, so what the input formatter has left in memory above and below them doesn't show.
+// The motion adaptive deinterlacer puts an interlaced picture lower, as with the BBC.
+struct Pal15kPlacement {
+    uint8_t presetID;
+    int16_t down;          // output lines (VDS_VB), after the scale change
+    uint8_t visibleStart;  // first active line of the output standard (VDS line counter)
+    uint16_t visibleLines;
+    uint8_t scale;         // output lines per source line
+    uint8_t ifBlankStop;   // IF_VB_SP (0: the preset's), where the input formatter starts the frame
+};
+static const Pal15kPlacement pal15kPlacements[] = {
+    // 1280x1024: the preset's input formatter starts the frame after the top of the overscan
+    {0x12, 105, 42, 1024, 3, 40},
+    {0x13, 3, 26, 720, 2, 0},
+    {0x14, 47, 49, 576, 2, 0},
+    {0x15, 138, 42, 1080, 3, 0},
+};
+
+void applyPal15kPlacement()
+{
+    pal15kLineStep = 0;
+    bool rgbhv = rto->videoStandardInput == 14 || rgbhvUpscaleLoading;
+    uint8_t mode = rgbhv ? rgbhvUpscaleBase : rto->videoStandardInput;
+    // measured with RGB/HV (an Amiga's 15 kHz VGA adapter); composite sync not yet
+    if (!rgbhv || mode != 2 || bbcMicroPlaced() || !integerHeightActive()) {
+        return;
+    }
+    const Pal15kPlacement *pp = nullptr;
+    for (const Pal15kPlacement &e : pal15kPlacements) {
+        if (e.presetID == rto->presetID) {
+            pp = &e;
+        }
+    }
+    if (pp == nullptr) {
+        return;
+    }
+    const Pal15kPlacement &p = *pp;
+    if (p.scale == 3) {
+        GBS::VDS_VSCALE_BYPS::write(0);
+        GBS::VDS_VSCALE::write(683); // 1.5x of the line-doubled source
+    }
+    if (p.ifBlankStop) {
+        GBS::IF_VB_SP::write(p.ifBlankStop);
+        GBS::IF_VB_ST::write(p.ifBlankStop - 2);
+    }
+    GBS::VDS_VB_ST::write(GBS::VDS_VB_ST::read() + p.down);
+    GBS::VDS_VB_SP::write(GBS::VDS_VB_SP::read() + p.down);
+    const uint16_t sourceLines = 288;
+    uint16_t picture = sourceLines * p.scale;
+    uint16_t margin = (p.visibleLines - picture) / 2;
+    uint16_t slack = margin < 2 ? margin : 2;
+    uint16_t top = p.visibleStart + margin;
+    GBS::VDS_DIS_VB_SP::write(top - 1 - slack);
+    GBS::VDS_DIS_VB_ST::write(top + picture + slack);
+    pal15kLineStep = p.scale * 3 / 4;
+    if (rto->motionAdaptiveDeinterlaceActive) {
+        rto->motionAdaptiveDeinterlaceActive = false; // placed for progressive: follow it now
+        placementFollowInterlace(true);
+        rto->motionAdaptiveDeinterlaceActive = true;
+    }
+    SerialM.print(F("PAL 15 kHz: ")); SerialM.print(p.scale); SerialM.println(F("x, centred"));
 }
 
 void doPostPresetLoadSteps()
@@ -4750,6 +4820,7 @@ void doPostPresetLoadSteps()
 
     applyIntegerHeight();
     applyBbcMicroPlacement();
+    applyPal15kPlacement();
     updateLineFilter();
 
     OutputComponentOrVGA();
@@ -6386,7 +6457,7 @@ void disableScanlines()
 
 void enableMotionAdaptDeinterlace()
 {
-    bbcMicroFollowInterlace(true);
+    placementFollowInterlace(true);
     freezeVideo();
     GBS::DEINT_00::write(0x19);          // 2_00 // bypass angular (else 0x00)
     GBS::MADPT_Y_MI_OFFSET::write(0x00); // 2_0b  // also used for scanline mixing
@@ -6424,7 +6495,7 @@ void enableMotionAdaptDeinterlace()
 
 void disableMotionAdaptDeinterlace()
 {
-    bbcMicroFollowInterlace(false);
+    placementFollowInterlace(false);
     GBS::MAPDT_VT_SEL_PRGV::write(1); // 2_16_7
     GBS::DEINT_00::write(0xff);       // 2_00
 
