@@ -3433,7 +3433,8 @@ boolean applyBestHTotal(uint16_t bestHTotal)
         //Serial.println("overflow h_blank_display_stop_position");
         h_blank_display_stop_position = bestHTotal * 0.178f;
     }
-    if ((h_blank_memory_start_position > bestHTotal) || (h_blank_memory_start_position > h_blank_display_start_position) || isLargeDiff) {
+    // a BBC Micro placement reads memory past the display window on purpose: keep it
+    if ((h_blank_memory_start_position > bestHTotal) || (h_blank_memory_start_position > h_blank_display_start_position && !bbcMicroPlaced()) || isLargeDiff) {
         //Serial.println("overflow h_blank_memory_start_position");
         h_blank_memory_start_position = h_blank_display_start_position * 0.971f;
     }
@@ -3799,48 +3800,177 @@ bool isBbcMicroSource()
 }
 
 // Centres the BBC picture in the output standard's visible area (as a display shows it).
-// Vertically: the 256-line area, half way between interlace on and off (they differ by one source
-// line, so at the exact 4x fit of 1280x1024 neither loses more than half a line), moving the
-// memory read start (VDS_VB) and closing the display window around the picture (the presets'
-// windows are sized for 288 lines and show leftover lines from memory above and below it).
+// Vertically: the 256-line area, moving the memory read start (VDS_VB) and closing the display
+// window around the picture (the presets' windows are sized for 288 lines and show leftover lines
+// from memory above and below it). With interlace sync (*TV ,0, and mode 7) the deinterlaced
+// picture comes out lower, by half or a whole source line depending on the BBC's field phase
+// (it changes with the mode, and the GBS can't tell which): bbcMicroFollowInterlace() moves it
+// up by 3/4 of a source line while the deinterlacer runs, so it is at most 1 output line off
+// (at 1280x1024, one line of an edge row's four). Progressive (*TV ,1) is exact. The
+// 1280x1024 preset's input formatter starts the frame after the BBC's first line: start it earlier.
 // Horizontally: every mode stays whole (mode 7 starts 1.5 us after modes 0-3, and the mode can't
 // be told from the signal), and within that the graphics modes 0-6 are centred, which leaves
-// mode 7 about 1.3 us right of centre. It moves where the input formatter starts the line
-// (IF_HBIN_SP, ADC clocks: PLLAD_MD per line). The source before that start is lost: at 1080p
-// the move stops short of that and the memory read (VDS_HB) does the rest. The display window
-// is opened to the memory line (the presets cut into the picture at 720p and 1080p and show the
-// blank level, which comes out green, beyond its end).
-// Measured with a BBC Model B.
+// mode 7 about 1.3 us right of centre. The display window opens 0.3 us before the earliest
+// picture start (modes 0-3) and closes 0.3 us after the latest end (mode 7), so nothing of the
+// memory line beyond it shows (the presets' windows show the blank level, which comes out green,
+// and leftovers in memory).
+// The picture gets the shape a 4:3 TV gives it (about 1.15) from the number of samples per line.
+// At 1920x1080 and 1280x720 that is the BBC's own pixel clock, 16 MHz: 1024 samples in its 64 us
+// line, so every sample is one mode 0 pixel (2 or 4 in the other graphics modes). The VDS scaler
+// can't narrow a line, and sampling that slowly (PLLAD_MD below about 2215) loses the input
+// formatter's vertical sync, so those keep the presets' sampling and the input formatter scales
+// the line down. Widening at 1280x1024 and 768x576 upsets the memory fetch, so those sample faster
+// and keep the presets' scale.
+// The horizontal registers are per output, measured with a BBC Model B (0: the preset's, rescaled
+// to the sampling rate).
 struct BbcMicroPlacement {
     uint8_t presetID;
     uint8_t down;          // output lines (VDS_VB)
-    uint8_t leftTenthsUs;  // 1/10 us of the source line (IF_HBIN_SP)
-    uint8_t earlier;       // output clocks (VDS_HB, with the display window)
-    uint8_t blankStart;    // output clocks of the memory line kept blank beyond 2% (junk at 720p)
     uint8_t visibleStart;  // first active line of the output standard (VDS line counter)
     uint16_t visibleLines;
     uint8_t scale;         // output lines per source line
+    uint8_t ifBlankStop;   // IF_VB_SP (0: the preset's), where the input formatter starts the frame
+    uint16_t lineSamples;  // samples per line (x2, as PLLAD_MD) for the 4:3 TV shape
+    bool unscaled;         // VDS_HSCALE bypassed (else the preset's scale)
+    uint16_t ifStart;      // IF_HBIN_SP: where the input formatter starts the line
+    uint16_t captureEnd;   // IF_HB_ST2
+    uint16_t readStart;    // VDS_HB_SP, VDS_HB_ST: memory read
+    uint16_t readEnd;
+    uint16_t windowStart;  // VDS_DIS_HB_SP, VDS_DIS_HB_ST: display window
+    uint16_t windowEnd;
 };
 static const BbcMicroPlacement bbcMicroPlacements[] = {
-    {0x12, 23, 0, 0, 0, 42, 1024, 4},   // 1280x1024: fills the height exactly
-    {0x13, 26, 52, 0, 100, 26, 720, 2}, // 1280x720 (integer height: 1x of the line-doubled source)
-    {0x14, 73, 2, 0, 0, 49, 576, 2},    // 768x576 (VSync starts on line 5)
-    {0x15, 42, 45, 19, 0, 42, 1080, 4}, // 1920x1080
+    // 1280x1024: fills the height exactly
+    {0x12, 18, 42, 1024, 4, 42, 2568, false, 0, 0, 130, 1982, 477, 1949},
+    // 1280x720 (integer height: 1x of the line-doubled source)
+    {0x13, 28, 26, 720, 2, 0, 2048, true, 0, 0, 496, 1500, 670, 1386},
+    // 768x576 (VSync starts on line 5)
+    {0x14, 74, 49, 576, 2, 0, 2586, false, 0, 1260, 299, 2516, 668, 2377},
+    // 1920x1080: the input formatter starts early (a later start, with the scale-down, puts data
+    // of the neighbouring line into the last 2 us of the picture)
+    {0x15, 45, 42, 1080, 4, 0, 2048, true, 40, 1010, 48, 1250, 327, 995},
 };
+
+static bool bbcMicroSampling = false;
+static uint16_t bbcMicroPresetLineLength = 0; // IF_HSYNC_RST of the preset, to rescale its IF timings
+static uint16_t bbcMicroScaledLine = 0;       // samples per line after the input formatter's scale-down, else 0
+
+const BbcMicroPlacement *bbcMicroPlacementFor(uint8_t presetID)
+{
+    for (const BbcMicroPlacement &p : bbcMicroPlacements) {
+        if (p.presetID == presetID) {
+            return &p;
+        }
+    }
+    return nullptr;
+}
+
+// early in the preset load: everything after it (clamp, coast, retiming, best htotal) works from
+// the sampling rate
+void applyBbcMicroSampling()
+{
+    bbcMicroSampling = false;
+    const BbcMicroPlacement *p = bbcMicroPlacementFor(rto->presetID);
+    if (!integerHeightActive() || p == nullptr || !isBbcMicroSource()) {
+        return;
+    }
+    bbcMicroPresetLineLength = GBS::IF_HSYNC_RST::read();
+    bbcMicroScaledLine = 0;
+    uint16_t md = GBS::PLLAD_MD::read();
+    if (p->lineSamples > md) {
+        GBS::PLLAD_MD::write(p->lineSamples);
+        GBS::IF_HSYNC_RST::write(p->lineSamples / 2);
+        GBS::IF_LINE_SP::write(p->lineSamples / 2 + 1 + 0x40);
+        latchPLLAD();
+    } else if (p->lineSamples < md) {
+        // linear: every segment at (in - out) / out * 4095, 12 bits
+        uint16_t rate = (uint32_t)(md - p->lineSamples) * 4095 / p->lineSamples;
+        uint8_t high = rate >> 4;
+        GBS::IF_HS_RATE_SEG0::write(high);
+        GBS::IF_HS_RATE_SEG1::write(high);
+        GBS::IF_HS_RATE_SEG2::write(high);
+        GBS::IF_HS_RATE_SEG3::write(high);
+        GBS::IF_HS_RATE_SEG4::write(high);
+        GBS::IF_HS_RATE_SEG5::write(high);
+        GBS::IF_HS_RATE_SEG6::write(high);
+        GBS::IF_HS_RATE_SEG7::write(high);
+        GBS::IF_HS_RATE_LOW::write(rate & 0x0f);
+        bbcMicroScaledLine = p->lineSamples / 2;
+    }
+    bbcMicroSampling = true;
+}
+
+// the input formatter's fixed timings are counted in samples of the preset's rate; kept even (the
+// line carries chroma in U/V pairs: an odd start swaps red and blue)
+static uint16_t bbcMicroRescale(uint16_t samples)
+{
+    return ((uint32_t)samples * GBS::IF_HSYNC_RST::read() / bbcMicroPresetLineLength) & ~1u;
+}
+
+// output lines per source line while a BBC Micro placement is active, else 0
+static uint8_t bbcMicroLineStep = 0;
+
+bool bbcMicroPlaced()
+{
+    return bbcMicroLineStep != 0;
+}
+
+// called as the motion adaptive deinterlacer turns on or off
+void bbcMicroFollowInterlace(bool deinterlacing)
+{
+    if (bbcMicroLineStep == 0 || deinterlacing == rto->motionAdaptiveDeinterlaceActive) {
+        return;
+    }
+    int16_t move = deinterlacing ? -bbcMicroLineStep : bbcMicroLineStep;
+    GBS::VDS_VB_ST::write(GBS::VDS_VB_ST::read() + move);
+    GBS::VDS_VB_SP::write(GBS::VDS_VB_SP::read() + move);
+}
 
 void applyBbcMicroPlacement()
 {
-    if (!integerHeightActive() || !isBbcMicroSource()) {
+    bbcMicroLineStep = 0;
+    const BbcMicroPlacement *pp = bbcMicroPlacementFor(rto->presetID);
+    if (!bbcMicroSampling || pp == nullptr) {
         return;
     }
-    for (const BbcMicroPlacement &p : bbcMicroPlacements) {
-        if (p.presetID != rto->presetID) {
-            continue;
+    {
+        const BbcMicroPlacement &p = *pp;
+        GBS::IF_HB_ST::write(bbcMicroRescale(GBS::IF_HB_ST::read()));
+        GBS::IF_HB_SP::write(bbcMicroRescale(GBS::IF_HB_SP::read()));
+        GBS::IF_HB_ST2::write(bbcMicroRescale(GBS::IF_HB_ST2::read()));
+        GBS::IF_HB_SP2::write(bbcMicroRescale(GBS::IF_HB_SP2::read()));
+        GBS::IF_HBIN_ST::write(bbcMicroRescale(GBS::IF_HBIN_ST::read()));
+        GBS::IF_HBIN_SP::write(bbcMicroRescale(GBS::IF_HBIN_SP::read()));
+        if (bbcMicroScaledLine) {
+            // the capture window counts scaled samples
+            uint32_t from = bbcMicroPresetLineLength, to = bbcMicroScaledLine;
+            GBS::IF_HB_ST2::write((GBS::IF_HB_ST2::read() * to / from) & ~1u);
+            GBS::IF_HB_SP2::write((GBS::IF_HB_SP2::read() * to / from) & ~1u);
+        }
+        if (p.unscaled) {
+            GBS::VDS_HSCALE::write(1023);
+            GBS::VDS_HSCALE_BYPS::write(1);
+        }
+        if (p.ifStart) {
+            GBS::IF_HBIN_SP::write(p.ifStart);
+        }
+        if (p.captureEnd) {
+            GBS::IF_HB_ST2::write(p.captureEnd);
+        }
+        if (p.readEnd) {
+            GBS::VDS_HB_SP::write(p.readStart);
+            GBS::VDS_HB_ST::write(p.readEnd);
+        }
+        if (p.windowEnd) {
+            GBS::VDS_DIS_HB_SP::write(p.windowStart);
+            GBS::VDS_DIS_HB_ST::write(p.windowEnd);
+        }
+        if (p.ifBlankStop) {
+            GBS::IF_VB_SP::write(p.ifBlankStop);
+            GBS::IF_VB_ST::write(p.ifBlankStop - 2);
         }
         GBS::VDS_VB_ST::write(GBS::VDS_VB_ST::read() + p.down);
         GBS::VDS_VB_SP::write(GBS::VDS_VB_SP::read() + p.down);
-        GBS::VDS_HB_ST::write(GBS::VDS_HB_ST::read() - p.earlier);
-        GBS::VDS_HB_SP::write(GBS::VDS_HB_SP::read() - p.earlier);
         // the display window opens one line before the picture; up to 2 lines of slack
         uint16_t picture = 256 * p.scale;
         uint16_t margin = (p.visibleLines - picture) / 2;
@@ -3848,11 +3978,12 @@ void applyBbcMicroPlacement()
         uint16_t top = p.visibleStart + margin;
         GBS::VDS_DIS_VB_SP::write(top - 1 - slack);
         GBS::VDS_DIS_VB_ST::write(top + picture + slack);
-        // the first clocks of the memory line can hold junk: keep them blank
-        GBS::VDS_DIS_HB_ST::write(GBS::VDS_HB_ST::read());
-        GBS::VDS_DIS_HB_SP::write(GBS::VDS_HB_SP::read() + GBS::VDS_HSYNC_RST::read() / 50 + p.blankStart);
-        uint32_t left = (uint32_t)p.leftTenthsUs * GBS::PLLAD_MD::read() / 640;
-        GBS::IF_HBIN_SP::write(GBS::IF_HBIN_SP::read() + left);
+        bbcMicroLineStep = p.scale * 3 / 4;
+        if (rto->motionAdaptiveDeinterlaceActive) {
+            rto->motionAdaptiveDeinterlaceActive = false; // placed for progressive: follow it now
+            bbcMicroFollowInterlace(true);
+            rto->motionAdaptiveDeinterlaceActive = true;
+        }
         SerialM.println(F("BBC Micro: picture centred"));
         return;
     }
@@ -3860,6 +3991,7 @@ void applyBbcMicroPlacement()
 
 void doPostPresetLoadSteps()
 {
+    bbcMicroSampling = false; // set again by applyBbcMicroSampling() for this load
     //unsigned long postLoadTimer = millis();
 
     // adco->r_gain gets applied if uopt->enableAutoGain is set.
@@ -4004,6 +4136,7 @@ void doPostPresetLoadSteps()
     }
 
     if (!rto->isCustomPreset) {
+        applyBbcMicroSampling();
         if (rto->videoStandardInput == 3 || rto->videoStandardInput == 4 ||
             rto->videoStandardInput == 8 || rto->videoStandardInput == 9) {
             GBS::IF_LD_RAM_BYPS::write(1); // 1_0c 0 no LD, do this before setIfHblankParameters
@@ -6253,6 +6386,7 @@ void disableScanlines()
 
 void enableMotionAdaptDeinterlace()
 {
+    bbcMicroFollowInterlace(true);
     freezeVideo();
     GBS::DEINT_00::write(0x19);          // 2_00 // bypass angular (else 0x00)
     GBS::MADPT_Y_MI_OFFSET::write(0x00); // 2_0b  // also used for scanline mixing
@@ -6290,6 +6424,7 @@ void enableMotionAdaptDeinterlace()
 
 void disableMotionAdaptDeinterlace()
 {
+    bbcMicroFollowInterlace(false);
     GBS::MAPDT_VT_SEL_PRGV::write(1); // 2_16_7
     GBS::DEINT_00::write(0xff);       // 2_00
 

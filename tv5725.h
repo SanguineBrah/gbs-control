@@ -225,6 +225,15 @@ public:
     typedef UReg<0x01, 0x02, 3, 1> IF_HS_PSHIFT_BYPS;
     typedef UReg<0x01, 0x02, 4, 1> IF_HS_TAP11_BYPS;
     typedef UReg<0x01, 0x02, 5, 2> IF_HS_Y_PDELAY;
+    typedef UReg<0x01, 0x03, 0, 8> IF_HS_RATE_SEG0; // horizontal scale down, 8 segments (high 8 bits)
+    typedef UReg<0x01, 0x04, 0, 8> IF_HS_RATE_SEG1;
+    typedef UReg<0x01, 0x05, 0, 8> IF_HS_RATE_SEG2;
+    typedef UReg<0x01, 0x06, 0, 8> IF_HS_RATE_SEG3;
+    typedef UReg<0x01, 0x07, 0, 8> IF_HS_RATE_SEG4;
+    typedef UReg<0x01, 0x08, 0, 8> IF_HS_RATE_SEG5;
+    typedef UReg<0x01, 0x09, 0, 8> IF_HS_RATE_SEG6;
+    typedef UReg<0x01, 0x0a, 0, 8> IF_HS_RATE_SEG7;
+    typedef UReg<0x01, 0x0b, 0, 4> IF_HS_RATE_LOW;  // low 4 bits, all segments
     typedef UReg<0x01, 0x0b, 4, 2> IF_HS_DEC_FACTOR;
     typedef UReg<0x01, 0x0b, 6, 1> IF_SEL_HSCALE;
     typedef UReg<0x01, 0x0b, 7, 1> IF_LD_SEL_PROV;
