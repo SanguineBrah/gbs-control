@@ -1114,11 +1114,13 @@ uint8_t rgbhvUpscaleBaseMode(uint16_t sourceLines, float sourceRate)
 }
 
 void setRgbhvUpscaleVPosition();
-void setRgbhvUpscaleHPosition();
+void setRgbhvUpscaleHPosition(int16_t extra);
+bool setRgbhvUpscaleGeometry();
 void updateLineFilter();
 
 // base preset family (videoStandardInput 1-4) of the active RGB/HV upscale; mode 14 hides it
 uint8_t rgbhvUpscaleBase = 0;
+bool rgbhvUpscaleLoading = false; // applyPresets() for an RGB/HV upscale is running
 
 // Loads the preset for scaling an RGB/HV source and applies the RGB/HV specific settings.
 // baseMode: 1-4 from rgbhvUpscaleBaseMode(), or 14 for the user's saved VGA upscale preset.
@@ -1131,7 +1133,9 @@ void applyRgbhvUpscalePreset(uint8_t baseMode)
     }
 
     rto->videoStandardInput = baseMode;
+    rgbhvUpscaleLoading = true;
     applyPresets(baseMode);
+    rgbhvUpscaleLoading = false;
 
     GBS::GBS_OPTION_SCALING_RGBHV::write(1);
     GBS::IF_INI_ST::write(16);   // fixes pal(at least) interlace
@@ -1190,8 +1194,8 @@ void applyRgbhvUpscalePreset(uint8_t baseMode)
         }
 
         float sfr = getSourceFieldRate(0);
-        if (sfr >= 69.0 && GBS::VDS_VSCALE::read() == 512 && integerHeightActive() && (rto->presetID == 0x05 || rto->presetID == 0x02)) {
-            // keep the integer 2x of applyIntegerHeight()
+        if (setRgbhvUpscaleGeometry()) {
+            // 60 Hz family presets: scale and position computed from the source timing
         } else if (sfr >= 69.0) {
             SerialM.println("source >= 70Hz");
             // increase vscale; vscale -= 57 seems to hit magic factor often
@@ -1201,7 +1205,7 @@ void applyRgbhvUpscalePreset(uint8_t baseMode)
         } else {
             // 50/60Hz, presumably
             setRgbhvUpscaleVPosition();
-            setRgbhvUpscaleHPosition();
+            setRgbhvUpscaleHPosition(0);
         }
     }
     updateLineFilter();
@@ -1245,7 +1249,7 @@ void setRgbhvUpscaleVPosition()
 // 18% in and is centred 58% in, so the picture came out right of centre (71 pixels at 1280x960).
 // Shifts in VDS_HB units (1.5 per output pixel at 1280x960/1024 and 720p, 0.7 at 1920x1080),
 // measured with VESA 640x480 at 60 Hz. 1920x1080 has its own IF_HB patch, which overshoots.
-void setRgbhvUpscaleHPosition()
+void setRgbhvUpscaleHPosition(int16_t extra)
 {
     if (rto->presetID >= 0x10) {
         return; // 50 Hz: no common source to align to
@@ -1259,7 +1263,144 @@ void setRgbhvUpscaleHPosition()
         case 0x05: shift = 27; break;   // 1920x1080
         default: return;
     }
+    shift += extra;
     shiftHorizontal(shift < 0 ? -shift : shift, shift < 0);
+}
+
+// Standard VGA/VESA timings for scaling RGB/HV 31 kHz sources (380-535 lines). The sync processor
+// gives the total line count, field rate and sync polarity, but not where the active picture is,
+// so that comes from the standard the source most likely follows.
+struct RgbhvSourceTiming {
+    uint16_t lines;       // total lines per frame
+    uint8_t rate;         // field rate, Hz
+    int8_t vsyncPositive; // -1: either (VGA tells 350 and 400 line modes apart by VSync polarity)
+    uint16_t activeLines;
+    uint8_t vsToActive;   // lines from the start of VSync to the first active line, as the
+                          // input formatter counts them (measured where it differs from the standard)
+    uint16_t hCentre;     // centre of the active picture, 1/1000 line after the start of HSync
+};
+static const RgbhvSourceTiming rgbhvSourceTimings[] = {
+    {525, 60, -1, 480, 35, 580}, // VESA 640x480@60
+    {520, 73, -1, 480, 31, 587}, // VESA 640x480@72
+    {500, 75, -1, 480, 19, 600}, // VESA 640x480@75
+    {509, 85, -1, 480, 28, 548}, // VESA 640x480@85
+    {449, 70, 1, 400, 34, 580},  // VGA 720x400@70, 640x400@70 (standard: 37)
+    {449, 70, 0, 350, 61, 580},  // VGA 640x350@70 (standard: 62)
+    {446, 85, -1, 400, 45, 577}, // VESA 720x400@85
+    {445, 85, 1, 400, 44, 577},  // VESA 640x400@85
+    {445, 85, 0, 350, 63, 577},  // VESA 640x350@85
+};
+
+// index into rgbhvSourceTimings, -1 if the timing isn't known
+int8_t findRgbhvSourceTiming(uint16_t lines, float rate, bool vsyncPositive)
+{
+    for (uint8_t i = 0; i < sizeof(rgbhvSourceTimings) / sizeof(rgbhvSourceTimings[0]); i++) {
+        const RgbhvSourceTiming &t = rgbhvSourceTimings[i];
+        if (abs((int)lines - (int)t.lines) <= 2 && fabs(rate - t.rate) <= 2.0f &&
+            (t.vsyncPositive < 0 || t.vsyncPositive == (int8_t)vsyncPositive)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// Scale and position for scaling RGB/HV 31 kHz sources with the 60 Hz family presets, at any rate.
+// The input vertical stop puts the source's first active line at the top of the display window
+// (23 does that for VESA 640x480@60, see setRgbhvUpscaleVPosition(); other timings start their
+// picture earlier or later). Unless Full Height is on, the picture is scaled by an integer 2x or
+// 1x when that fills at least 70% of the output height, else it is scaled to fill it. It is then
+// centred in the area a display shows (the output standard's active lines, which the presets'
+// display windows only roughly match) and the window is narrowed to it.
+// Returns false for presets it doesn't handle.
+struct RgbhvOutputArea {
+    uint8_t presetID;
+    uint16_t visibleStart; // first active line of the output standard (VDS line counter)
+    uint16_t visibleLines;
+    uint8_t pictureOffset; // first picture line minus VDS_DIS_VB_SP, with the stop above
+};
+static const RgbhvOutputArea rgbhvOutputAreas[] = {
+    {0x01, 40, 960, 2},  // 1280x960
+    {0x02, 42, 1024, 0}, // 1280x1024
+    {0x03, 26, 720, 2},  // 1280x720
+    {0x04, 32, 480, 0},  // 720x480
+    {0x05, 42, 1080, 0}, // 1920x1080
+};
+
+bool setRgbhvUpscaleGeometry()
+{
+    const RgbhvOutputArea *area = nullptr;
+    for (const RgbhvOutputArea &a : rgbhvOutputAreas) {
+        if (a.presetID == rto->presetID) {
+            area = &a;
+        }
+    }
+    if (area == nullptr) {
+        return false;
+    }
+    uint16_t lines = GBS::STATUS_SYNC_PROC_VTOTAL::read() + 1;
+    float rate = getSourceFieldRate(0);
+    int8_t known = findRgbhvSourceTiming(lines, rate, GBS::STATUS_SYNC_PROC_VSPOL::read());
+    // unknown timings: assume VESA-like blanking
+    RgbhvSourceTiming t = {lines, 0, -1, (uint16_t)(lines >= 490 ? 480 : lines - 49), 35, 580};
+    if (known >= 0) {
+        t = rgbhvSourceTimings[known];
+    }
+    uint16_t active = t.activeLines;
+
+    int16_t stop = (rto->presetID == 0x05 || rto->presetID == 0x02) ? 25 : (rto->presetID == 0x04 ? 22 : 23);
+    stop -= 35 - (int16_t)t.vsToActive;
+    if (stop < 2) {
+        stop = 2;
+    }
+    GBS::IF_VB_SP::write(stop);
+    GBS::IF_VB_ST::write(stop - 2);
+
+    uint16_t windowStart = GBS::VDS_DIS_VB_SP::read();
+    uint16_t window = area->visibleLines;
+    uint8_t factor = 0;
+    if (integerHeightActive()) {
+        if (2 * active <= window && 20 * active >= 7 * window) {
+            factor = 2;
+        } else if (active <= window && 10 * active >= 7 * window) {
+            factor = 1;
+        }
+    }
+    uint16_t picture;
+    if (factor == 2) {
+        GBS::VDS_VSCALE_BYPS::write(0);
+        GBS::VDS_VSCALE::write(512);
+        picture = 2 * active;
+    } else if (factor == 1) {
+        GBS::VDS_VSCALE_BYPS::write(1);
+        picture = active;
+    } else {
+        uint32_t vscale = ((uint32_t)active * 1024 + window - 1) / window;
+        if (vscale > 1023) {
+            vscale = 1023;
+        }
+        GBS::VDS_VSCALE_BYPS::write(0);
+        GBS::VDS_VSCALE::write(vscale);
+        picture = (uint32_t)active * 1024 / vscale;
+    }
+    // move the picture (memory read start) so it is centred in the visible area
+    uint16_t pictureStart = area->visibleStart + (picture < window ? (window - picture) / 2 : 0);
+    int16_t shift = (int16_t)pictureStart - (int16_t)(windowStart + area->pictureOffset);
+    if ((int16_t)GBS::VDS_VB_ST::read() + shift >= 0 && (int16_t)GBS::VDS_VB_SP::read() + shift >= 0) {
+        GBS::VDS_VB_ST::write(GBS::VDS_VB_ST::read() + shift);
+        GBS::VDS_VB_SP::write(GBS::VDS_VB_SP::read() + shift);
+    }
+    if (picture + 8 < window) {
+        // blank the rest; a few lines of slack keep sources that sit slightly off-centre whole
+        GBS::VDS_DIS_VB_SP::write(pictureStart - 1 - 4);
+        GBS::VDS_DIS_VB_ST::write(pictureStart + picture + 4);
+    }
+    SerialM.printf("source %u lines %.1f Hz: %u active, scale %s\n", lines, rate, active,
+                   factor == 2 ? "2x" : (factor == 1 ? "1x" : "fill"));
+
+    // the horizontal shifts were measured with VESA 640x480@60 (centre 0.58 of the line)
+    int16_t extra = ((int32_t)(580 - (int16_t)t.hCentre) * GBS::VDS_HSYNC_RST::read()) / 1000;
+    setRgbhvUpscaleHPosition(extra);
+    return true;
 }
 
 // Places the HDBypass VSync for H/V sync passthrough so the picture keeps the source's vertical
@@ -3563,7 +3704,11 @@ void applyIntegerHeight()
     if (!integerHeightActive()) {
         return;
     }
-    uint8_t mode = rto->videoStandardInput == 14 ? rgbhvUpscaleBase : rto->videoStandardInput;
+    bool rgbhv = rto->videoStandardInput == 14 || rgbhvUpscaleLoading;
+    uint8_t mode = rgbhv ? rgbhvUpscaleBase : rto->videoStandardInput;
+    if (rgbhv && mode == 3) {
+        return; // setRgbhvUpscaleGeometry() handles these
+    }
     const IntegerHeightPreset *p = nullptr;
     for (const IntegerHeightPreset &e : integerHeightPresets) {
         if (e.presetID == rto->presetID && (e.videoStandardInput == 0 || e.videoStandardInput == mode)) {
