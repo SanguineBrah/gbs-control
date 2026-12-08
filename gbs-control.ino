@@ -1118,8 +1118,12 @@ void setRgbhvUpscaleVPosition();
 // Loads the preset for scaling an RGB/HV source and applies the RGB/HV specific settings.
 // baseMode: 1-4 from rgbhvUpscaleBaseMode(), or 14 for the user's saved VGA upscale preset.
 // Leaves rto->videoStandardInput at 14 (scaling RGB/HV).
+// base preset family (videoStandardInput 1-4) of the active RGB/HV upscale; mode 14 hides it
+uint8_t rgbhvUpscaleBase = 0;
+
 void applyRgbhvUpscalePreset(uint8_t baseMode)
 {
+    rgbhvUpscaleBase = baseMode;
     if (uopt->presetPreference == 10) {
         uopt->presetPreference = Output960P; // fix presetPreference which can be "bypass"
     }
@@ -1184,8 +1188,8 @@ void applyRgbhvUpscalePreset(uint8_t baseMode)
         }
 
         float sfr = getSourceFieldRate(0);
-        if (sfr >= 69.0 && GBS::VDS_VSCALE::read() == 512 && integerHeight1080Active()) {
-            // keep the integer 2x of applyIntegerHeight1080()
+        if (sfr >= 69.0 && GBS::VDS_VSCALE::read() == 512 && integerHeightActive() && (rto->presetID == 0x05 || rto->presetID == 0x02)) {
+            // keep the integer 2x of applyIntegerHeight()
         } else if (sfr >= 69.0) {
             SerialM.println("source >= 70Hz");
             // increase vscale; vscale -= 57 seems to hit magic factor often
@@ -1203,9 +1207,9 @@ void applyRgbhvUpscalePreset(uint8_t baseMode)
 // like), which reuse the 480p/576p presets. Raising IF_VB_SP moves the picture up by one source line.
 // 60 Hz presets: it used to be 8, which put the picture ~15 source lines low in every output
 // resolution (30 lines at 1280x960, with the bottom of the picture cut off). 23 puts the first active
-// line of VESA 640x480 (35 lines after VSync) on the first output line. 1920x1080 scales by 2.25 and
-// needs 2 lines more to fit the whole picture; 720x480 one line less to keep the top line out of
-// the blanking.
+// line of VESA 640x480 (35 lines after VSync) on the first output line. 1920x1080 and 1280x1024
+// need 2 lines more to start the picture on their first active line (and to fit it whole at
+// 2.25x / 2.11x with Full Height on); 720x480 one line less to keep the top line out of the blanking.
 // 50 Hz presets (presetID 0x1x) show the 480 source lines in a taller frame; 8 centres them at
 // 1280x1024 and leaves the whole picture visible in the others.
 void setRgbhvUpscaleVPosition()
@@ -1213,7 +1217,7 @@ void setRgbhvUpscaleVPosition()
     uint16_t stop;
     if (rto->presetID >= 0x10) {
         stop = 8;
-    } else if (rto->presetID == 0x05) { // 1920x1080
+    } else if (rto->presetID == 0x05 || rto->presetID == 0x02) { // 1920x1080, 1280x1024
         stop = 25;
     } else if (rto->presetID == 0x04) { // 720x480
         stop = 22;
@@ -3466,38 +3470,71 @@ uint32_t getPllRate()
 
 #define AUTO_GAIN_INIT 0x48
 
-// The NTSC 1920x1080 preset scales its 480 line-doubled lines by 2.25 (VDS_VSCALE 455) to fill
-// the screen: 4.5x for 240p sources, 2.25x for 480p. Unless Full Height is on, use an integer 2
-// (4x / 2x) instead and centre the 960 lines, with black borders above and below: no fractional
-// vertical scaling, nothing cropped. The 50 Hz (PAL) 1080p preset is already an integer 4x.
+// Some presets fill the screen with a fractional vertical scale of the (line-doubled) source:
+//   NTSC 1920x1080: 480 lines x 2.25 (VDS_VSCALE 455) = 4.5x for 240p, 2.25x for 480p
+//   NTSC 1280x1024: 480 lines x ~2.11 (VDS_VSCALE 485)
+//   PAL  1280x720:  576 lines x 1.25 (VDS_VSCALE 819) = 2.5x for 288p
+// Unless Full Height is on, use the nearest exact integer below it instead and centre the
+// picture with black borders above and below: no fractional vertical scaling, nothing cropped.
+// VDS_VSCALE 512 is exactly 2x; for 1x the scaler is bypassed (other values are not exact).
 // Only applies while VSCALE still has the preset's value, so the special cases that set their own
-// scale (24 kHz sources, 70 Hz VGA, custom presets) are left alone.
-bool integerHeight1080Active()
+// scale (24 kHz sources, 70 Hz VGA, custom presets) are left alone. The 960p, PAL 1024p and PAL
+// 1080p presets are already integer (2x of the line-doubled source).
+struct IntegerHeightPreset {
+    uint8_t presetID;
+    uint8_t videoStandardInput; // 0: any
+    uint16_t presetVscale;
+    uint16_t pictureLines;      // output lines of the picture at the integer scale
+    bool bypass;                // 1x: bypass the vertical scaler, else VDS_VSCALE 512 (2x)
+};
+static const IntegerHeightPreset integerHeightPresets[] = {
+    {0x05, 0, 455, 960, false}, // NTSC 1920x1080: 4x 240p, 2x 480p
+    {0x02, 0, 485, 960, false}, // NTSC 1280x1024: 4x 240p, 2x 480p
+    {0x13, 2, 819, 576, true},  // PAL 1280x720, 288p sources: 2x
+};
+
+bool integerHeightActive()
 {
-    return rto->presetID == 0x05 && !uopt->wantFullHeight && !rto->isCustomPreset;
+    return !uopt->wantFullHeight && !rto->isCustomPreset;
 }
 
-void applyIntegerHeight1080()
+void applyIntegerHeight()
 {
-    if (!integerHeight1080Active() || GBS::VDS_VSCALE::read() != 455) {
+    if (!integerHeightActive()) {
         return;
     }
-    const uint16_t pictureLines = 960; // 480 line-doubled lines x 2
+    uint8_t mode = rto->videoStandardInput == 14 ? rgbhvUpscaleBase : rto->videoStandardInput;
+    const IntegerHeightPreset *p = nullptr;
+    for (const IntegerHeightPreset &e : integerHeightPresets) {
+        if (e.presetID == rto->presetID && (e.videoStandardInput == 0 || e.videoStandardInput == mode)) {
+            p = &e;
+            break;
+        }
+    }
+    if (p == nullptr || GBS::VDS_VSCALE::read() != p->presetVscale || GBS::VDS_VSCALE_BYPS::read()) {
+        return;
+    }
     uint16_t activeStart = GBS::VDS_DIS_VB_SP::read();
     uint16_t activeEnd = GBS::VDS_DIS_VB_ST::read();
-    if (activeEnd <= activeStart + pictureLines) {
+    if (activeEnd <= activeStart + p->pictureLines) {
         return;
     }
-    uint16_t margin = (activeEnd - activeStart - pictureLines) / 2;
+    uint16_t margin = (activeEnd - activeStart - p->pictureLines) / 2;
 
-    GBS::VDS_VSCALE::write(512);
+    if (p->bypass) {
+        GBS::VDS_VSCALE_BYPS::write(1);
+    } else {
+        GBS::VDS_VSCALE::write(512);
+    }
     // moving the memory read start down moves the picture down by as many output lines
     GBS::VDS_VB_ST::write(GBS::VDS_VB_ST::read() + margin);
     GBS::VDS_VB_SP::write(GBS::VDS_VB_SP::read() + margin);
-    // blank everything outside the picture (the display window opens one line before it)
-    GBS::VDS_DIS_VB_SP::write(activeStart + margin - 1);
-    GBS::VDS_DIS_VB_ST::write(activeStart + margin + pictureLines);
-    SerialM.println(F("integer height: 2x"));
+    // blank the rest of the old picture area (the display window opens one line before the
+    // picture); a few lines of slack keep sources that sit slightly off-centre from being cropped
+    const uint16_t slack = margin > 4 ? 4 : margin;
+    GBS::VDS_DIS_VB_SP::write(activeStart + margin - 1 - slack);
+    GBS::VDS_DIS_VB_ST::write(activeStart + margin + p->pictureLines + slack);
+    SerialM.println(p->bypass ? F("integer height: 1x") : F("integer height: 2x"));
 }
 
 void doPostPresetLoadSteps()
@@ -4261,7 +4298,7 @@ void doPostPresetLoadSteps()
     GBS::INTERRUPT_CONTROL_00::write(0xff); // reset irq status
     GBS::INTERRUPT_CONTROL_00::write(0x00);
 
-    applyIntegerHeight1080();
+    applyIntegerHeight();
 
     OutputComponentOrVGA();
 
