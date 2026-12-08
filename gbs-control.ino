@@ -1114,6 +1114,7 @@ uint8_t rgbhvUpscaleBaseMode(uint16_t sourceLines, float sourceRate)
 }
 
 void setRgbhvUpscaleVPosition();
+void updateLineFilter();
 
 // base preset family (videoStandardInput 1-4) of the active RGB/HV upscale; mode 14 hides it
 uint8_t rgbhvUpscaleBase = 0;
@@ -1201,6 +1202,7 @@ void applyRgbhvUpscalePreset(uint8_t baseMode)
             setRgbhvUpscaleVPosition();
         }
     }
+    updateLineFilter();
 }
 
 // Vertical position for scaling RGB/HV 50/60 Hz sources of 380 to 535 lines (VESA 640x480 and the
@@ -2467,6 +2469,31 @@ void invertVS()
     writeOneByte(0x0f, (uint8_t)((newSP & 0x0ff0) >> 4));
 }
 
+// The VDS line filter interpolates between source lines. At a fractional vertical scale it evens
+// out the line heights (otherwise some source lines get one more output line than others), but at
+// an integer scale it only blurs, so it is kept off there whatever the user setting.
+// VDS_VSCALE: 512 is 2x, 1023 practically 1x. 15 kHz sources are line doubled before the scaler,
+// so for them 683 (1.5x of the doubled lines) is 3x of the source, unless the motion adaptive
+// deinterlacer fills the memory with distinct lines.
+bool verticalScaleIsInteger()
+{
+    if (GBS::VDS_VSCALE_BYPS::read()) {
+        return true;
+    }
+    uint16_t vscale = GBS::VDS_VSCALE::read();
+    if (vscale == 512 || vscale >= 1023) {
+        return true;
+    }
+    uint8_t mode = rto->videoStandardInput == 14 ? rgbhvUpscaleBase : rto->videoStandardInput;
+    bool lineDoubled = (mode == 1 || mode == 2) && !rto->motionAdaptiveDeinterlaceActive;
+    return lineDoubled && (vscale == 683 || vscale == 684);
+}
+
+void updateLineFilter()
+{
+    GBS::VDS_D_RAM_BYPS::write(!(uopt->wantVdsLineFilter && !verticalScaleIsInteger()));
+}
+
 void scaleVertical(uint16_t amountToScale, bool subtracting)
 {
     uint16_t vscale = GBS::VDS_VSCALE::read();
@@ -2500,6 +2527,7 @@ void scaleVertical(uint16_t amountToScale, bool subtracting)
     SerialM.print("VScale: ");
     SerialM.println(vscale);
     GBS::VDS_VSCALE::write(vscale);
+    updateLineFilter();
 }
 
 // modified to move VBSP, set VBST to VBSP-2
@@ -4039,11 +4067,7 @@ void doPostPresetLoadSteps()
     // 5_06 + 5_08 will be the target center value, 5_07 sets general offset
     // s3s3as00 s3s3bs00 s3s3cs00
 
-    if (uopt->wantVdsLineFilter) {
-        GBS::VDS_D_RAM_BYPS::write(0);
-    } else {
-        GBS::VDS_D_RAM_BYPS::write(1);
-    }
+    updateLineFilter(); // again below, once the vertical scale is final
 
     if (uopt->wantPeaking) {
         GBS::VDS_PK_Y_H_BYPS::write(0);
@@ -4307,6 +4331,7 @@ void doPostPresetLoadSteps()
     GBS::INTERRUPT_CONTROL_00::write(0x00);
 
     applyIntegerHeight();
+    updateLineFilter();
 
     OutputComponentOrVGA();
 
@@ -5974,6 +5999,7 @@ void enableMotionAdaptDeinterlace()
     delay(60);
     GBS::MAPDT_VT_SEL_PRGV::write(0); // 2_16_7
     rto->motionAdaptiveDeinterlaceActive = true;
+    updateLineFilter();
 }
 
 void disableMotionAdaptDeinterlace()
@@ -5997,6 +6023,7 @@ void disableMotionAdaptDeinterlace()
     //GBS::MADPT_EN_UV_DEINT::write(0); // 2_3a 0
     //GBS::MADPT_EN_STILL_FOR_NRD::write(0); // 2_3a 3 (new)
     rto->motionAdaptiveDeinterlaceActive = false;
+    updateLineFilter();
 }
 
 boolean snapToIntegralFrameRate(void)
@@ -7280,7 +7307,7 @@ void loadDefaultUserOptions()
     uopt->wantScanlines = 0;
     uopt->wantOutputComponent = 0;
     uopt->deintMode = 0;
-    uopt->wantVdsLineFilter = 0;
+    uopt->wantVdsLineFilter = 1; // only used at fractional vertical scales, see updateLineFilter()
     uopt->wantPeaking = 1;
     uopt->preferScalingRgbhv = 1;
     uopt->wantTap6 = 1;
@@ -9386,15 +9413,9 @@ void handleType2Command(char argument)
             break;
         case 'm':
             SerialM.print(F("Line Filter: "));
-            if (uopt->wantVdsLineFilter) {
-                uopt->wantVdsLineFilter = 0;
-                GBS::VDS_D_RAM_BYPS::write(1);
-                SerialM.println("off");
-            } else {
-                uopt->wantVdsLineFilter = 1;
-                GBS::VDS_D_RAM_BYPS::write(0);
-                SerialM.println("on");
-            }
+            uopt->wantVdsLineFilter = !uopt->wantVdsLineFilter;
+            updateLineFilter();
+            SerialM.println(uopt->wantVdsLineFilter ? "on" : "off");
             saveUserPrefs();
             break;
         case 'n':
