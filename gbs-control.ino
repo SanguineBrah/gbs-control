@@ -1114,6 +1114,7 @@ uint8_t rgbhvUpscaleBaseMode(uint16_t sourceLines, float sourceRate)
 }
 
 void setRgbhvUpscaleVPosition();
+void setRgbhvUpscaleHPosition();
 void updateLineFilter();
 
 // base preset family (videoStandardInput 1-4) of the active RGB/HV upscale; mode 14 hides it
@@ -1200,6 +1201,7 @@ void applyRgbhvUpscalePreset(uint8_t baseMode)
         } else {
             // 50/60Hz, presumably
             setRgbhvUpscaleVPosition();
+            setRgbhvUpscaleHPosition();
         }
     }
     updateLineFilter();
@@ -1236,6 +1238,28 @@ void setRgbhvUpscaleVPosition()
     }
     GBS::IF_VB_SP::write(stop);
     GBS::IF_VB_ST::write(stop - 2);
+}
+
+// Horizontal position for scaling RGB/HV 60 Hz sources of 380 to 535 lines. The 480p presets are
+// centred for CEA 720x480 timing, whose active video starts 14% into the line; VESA 640x480 starts
+// 18% in and is centred 58% in, so the picture came out right of centre (71 pixels at 1280x960).
+// Shifts in VDS_HB units (1.5 per output pixel at 1280x960/1024 and 720p, 0.7 at 1920x1080),
+// measured with VESA 640x480 at 60 Hz. 1920x1080 has its own IF_HB patch, which overshoots.
+void setRgbhvUpscaleHPosition()
+{
+    if (rto->presetID >= 0x10) {
+        return; // 50 Hz: no common source to align to
+    }
+    int16_t shift;
+    switch (rto->presetID) {
+        case 0x01: shift = -106; break; // 1280x960
+        case 0x02: shift = -98; break;  // 1280x1024
+        case 0x03: shift = -60; break;  // 1280x720
+        case 0x04: shift = -130; break; // 720x480
+        case 0x05: shift = 27; break;   // 1920x1080
+        default: return;
+    }
+    shiftHorizontal(shift < 0 ? -shift : shift, shift < 0);
 }
 
 // Places the HDBypass VSync for H/V sync passthrough so the picture keeps the source's vertical
