@@ -1226,8 +1226,8 @@ void applyRgbhvUpscalePreset(uint8_t baseMode)
 // line of VESA 640x480 (35 lines after VSync) on the first output line. 1920x1080 and 1280x1024
 // need 2 lines more to start the picture on their first active line (and to fit it whole at
 // 2.25x / 2.11x with Full Height on); 720x480 one line less to keep the top line out of the blanking.
-// 50 Hz presets (presetID 0x1x) show the 480 source lines in a taller frame; 8 centres them at
-// 1280x1024 and leaves the whole picture visible in the others, 12 centres the 2x picture at
+// 50 Hz presets (presetID 0x1x) show the 480 source lines in a taller frame; 8 leaves the whole
+// picture visible (768x576 and 1280x1024 are then centred by the memory read start), 12 centres the 2x picture at
 // 1920x1080 (18 fills it at 2.25x with Full Height on), and 1280x720 is
 // switched to 1.5x so the picture fills it like the 60 Hz preset.
 void setRgbhvUpscaleVPosition()
@@ -1250,6 +1250,12 @@ void setRgbhvUpscaleVPosition()
     }
     GBS::IF_VB_SP::write(stop);
     GBS::IF_VB_ST::write(stop - 2);
+
+    // 50 Hz 768x576 and 1280x1024 put the picture 72 and 13 lines high (the input stop can't go
+    // lower), so move the memory read start down instead
+    uint16_t down = rto->presetID == 0x14 ? 72 : (rto->presetID == 0x12 ? 13 : 0);
+    GBS::VDS_VB_ST::write(GBS::VDS_VB_ST::read() + down);
+    GBS::VDS_VB_SP::write(GBS::VDS_VB_SP::read() + down);
 }
 
 // Horizontal position for scaling RGB/HV 60 Hz sources of 380 to 535 lines. The 480p presets are
