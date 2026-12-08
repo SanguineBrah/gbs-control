@@ -1348,8 +1348,12 @@ bool setRgbhvUpscaleGeometry()
     uint16_t lines = GBS::STATUS_SYNC_PROC_VTOTAL::read() + 1;
     float rate = getSourceFieldRate(0);
     int8_t known = findRgbhvSourceTiming(lines, rate, GBS::STATUS_SYNC_PROC_VSPOL::read());
-    // unknown timings: assume VESA-like blanking
-    RgbhvSourceTiming t = {lines, 0, -1, (uint16_t)(lines >= 490 ? 480 : lines - 49), 35, 580};
+    // unknown timings: VESA-like proportions (about 92% of the lines active, starting 6.5% of the
+    // frame after VSync), which also fits the 24 kHz (~400 line) class
+    RgbhvSourceTiming t = {lines, 0, -1, (uint16_t)((lines * 92 + 50) / 100), (uint8_t)((lines * 13 + 100) / 200), 580};
+    if (t.activeLines > 480 && lines < 540) {
+        t.activeLines = 480;
+    }
     if (known >= 0) {
         t = rgbhvSourceTimings[known];
     }
