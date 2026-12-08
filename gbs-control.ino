@@ -3803,24 +3803,29 @@ bool isBbcMicroSource()
 // line, so at the exact 4x fit of 1280x1024 neither loses more than half a line), moving the
 // memory read start (VDS_VB) and closing the display window around the picture (the presets'
 // windows are sized for 288 lines and show leftover lines from memory above and below it).
-// Horizontally: the span from the left edge of modes 0-3 to the right edge of mode 7, moving where
-// the input formatter starts the line (IF_HBIN_SP, ADC clocks: PLLAD_MD per line), with the display
-// window opened to the memory line (the presets cut into the picture at 720p and 1080p and show
-// the blank level, which comes out green, beyond its end).
+// Horizontally: every mode stays whole (mode 7 starts 1.5 us after modes 0-3, and the mode can't
+// be told from the signal), and within that the graphics modes 0-6 are centred, which leaves
+// mode 7 about 1.3 us right of centre. It moves where the input formatter starts the line
+// (IF_HBIN_SP, ADC clocks: PLLAD_MD per line). The source before that start is lost: at 1080p
+// the move stops short of that and the memory read (VDS_HB) does the rest. The display window
+// is opened to the memory line (the presets cut into the picture at 720p and 1080p and show the
+// blank level, which comes out green, beyond its end).
 // Measured with a BBC Model B.
 struct BbcMicroPlacement {
     uint8_t presetID;
     uint8_t down;          // output lines (VDS_VB)
     uint8_t leftTenthsUs;  // 1/10 us of the source line (IF_HBIN_SP)
+    uint8_t earlier;       // output clocks (VDS_HB, with the display window)
+    uint8_t blankStart;    // output clocks of the memory line kept blank beyond 2% (junk at 720p)
     uint8_t visibleStart;  // first active line of the output standard (VDS line counter)
     uint16_t visibleLines;
     uint8_t scale;         // output lines per source line
 };
 static const BbcMicroPlacement bbcMicroPlacements[] = {
-    {0x12, 23, 4, 42, 1024, 4},  // 1280x1024: fills the height exactly
-    {0x13, 26, 57, 26, 720, 2},  // 1280x720 (integer height: 1x of the line-doubled source)
-    {0x14, 73, 7, 49, 576, 2},   // 768x576 (VSync starts on line 5)
-    {0x15, 42, 59, 42, 1080, 4}, // 1920x1080
+    {0x12, 23, 0, 0, 0, 42, 1024, 4},   // 1280x1024: fills the height exactly
+    {0x13, 26, 52, 0, 100, 26, 720, 2}, // 1280x720 (integer height: 1x of the line-doubled source)
+    {0x14, 73, 2, 0, 0, 49, 576, 2},    // 768x576 (VSync starts on line 5)
+    {0x15, 42, 45, 19, 0, 42, 1080, 4}, // 1920x1080
 };
 
 void applyBbcMicroPlacement()
@@ -3834,6 +3839,8 @@ void applyBbcMicroPlacement()
         }
         GBS::VDS_VB_ST::write(GBS::VDS_VB_ST::read() + p.down);
         GBS::VDS_VB_SP::write(GBS::VDS_VB_SP::read() + p.down);
+        GBS::VDS_HB_ST::write(GBS::VDS_HB_ST::read() - p.earlier);
+        GBS::VDS_HB_SP::write(GBS::VDS_HB_SP::read() - p.earlier);
         // the display window opens one line before the picture; up to 2 lines of slack
         uint16_t picture = 256 * p.scale;
         uint16_t margin = (p.visibleLines - picture) / 2;
@@ -3841,9 +3848,9 @@ void applyBbcMicroPlacement()
         uint16_t top = p.visibleStart + margin;
         GBS::VDS_DIS_VB_SP::write(top - 1 - slack);
         GBS::VDS_DIS_VB_ST::write(top + picture + slack);
-        // the first few clocks of the memory line can hold junk (720p): keep 2% of the line blank
+        // the first clocks of the memory line can hold junk: keep them blank
         GBS::VDS_DIS_HB_ST::write(GBS::VDS_HB_ST::read());
-        GBS::VDS_DIS_HB_SP::write(GBS::VDS_HB_SP::read() + GBS::VDS_HSYNC_RST::read() / 50);
+        GBS::VDS_DIS_HB_SP::write(GBS::VDS_HB_SP::read() + GBS::VDS_HSYNC_RST::read() / 50 + p.blankStart);
         uint32_t left = (uint32_t)p.leftTenthsUs * GBS::PLLAD_MD::read() / 640;
         GBS::IF_HBIN_SP::write(GBS::IF_HBIN_SP::read() + left);
         SerialM.println(F("BBC Micro: picture centred"));
