@@ -1397,6 +1397,9 @@ bool setRgbhvUpscaleGeometry()
     // move the picture (memory read start) so it is centred in the visible area
     uint16_t pictureStart = area->visibleStart + (picture < window ? (window - picture) / 2 : 0);
     int16_t shift = (int16_t)pictureStart - (int16_t)(windowStart + area->pictureOffset);
+    if (factor == 0 && !uopt->wantVdsLineFilter) {
+        shift += 2; // the line filter (on at fractional scales, see updateLineFilter()) delays the picture
+    }
     if ((int16_t)GBS::VDS_VB_ST::read() + shift >= 0 && (int16_t)GBS::VDS_VB_SP::read() + shift >= 0) {
         GBS::VDS_VB_ST::write(GBS::VDS_VB_ST::read() + shift);
         GBS::VDS_VB_SP::write(GBS::VDS_VB_SP::read() + shift);
