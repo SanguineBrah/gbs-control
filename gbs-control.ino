@@ -1403,8 +1403,8 @@ bool setRgbhvUpscaleGeometry()
     // move the picture (memory read start) so it is centred in the visible area
     uint16_t pictureStart = area->visibleStart + (picture < window ? (window - picture) / 2 : 0);
     int16_t shift = (int16_t)pictureStart - (int16_t)(windowStart + area->pictureOffset);
-    if (factor == 0 && !uopt->wantVdsLineFilter) {
-        shift += 2; // the line filter (on at fractional scales, see updateLineFilter()) delays the picture
+    if (factor == 0 && verticalScaleIsInteger()) {
+        shift += 2; // positions are measured with the line filter on, which delays the picture (see updateLineFilter())
     }
     if ((int16_t)GBS::VDS_VB_ST::read() + shift >= 0 && (int16_t)GBS::VDS_VB_SP::read() + shift >= 0) {
         GBS::VDS_VB_ST::write(GBS::VDS_VB_ST::read() + shift);
@@ -2657,7 +2657,8 @@ void invertVS()
 
 // The VDS line filter interpolates between source lines. At a fractional vertical scale it evens
 // out the line heights (otherwise some source lines get one more output line than others), but at
-// an integer scale it only blurs, so it is kept off there whatever the user setting.
+// an integer scale it only blurs. So it is automatic: on exactly when the scale is not an integer.
+// The old user setting (wantVdsLineFilter) is still stored but no longer used.
 // VDS_VSCALE: 512 is 2x, 1023 practically 1x. 15 kHz sources are line doubled before the scaler,
 // so for them 683 (1.5x of the doubled lines) is 3x of the source, unless the motion adaptive
 // deinterlacer fills the memory with distinct lines.
@@ -2677,7 +2678,7 @@ bool verticalScaleIsInteger()
 
 void updateLineFilter()
 {
-    GBS::VDS_D_RAM_BYPS::write(!(uopt->wantVdsLineFilter && !verticalScaleIsInteger()));
+    GBS::VDS_D_RAM_BYPS::write(verticalScaleIsInteger());
 }
 
 void scaleVertical(uint16_t amountToScale, bool subtracting)
@@ -7497,7 +7498,7 @@ void loadDefaultUserOptions()
     uopt->wantScanlines = 0;
     uopt->wantOutputComponent = 0;
     uopt->deintMode = 0;
-    uopt->wantVdsLineFilter = 1; // only used at fractional vertical scales, see updateLineFilter()
+    uopt->wantVdsLineFilter = 1; // unused, the line filter is automatic (see updateLineFilter())
     uopt->wantPeaking = 1;
     uopt->preferScalingRgbhv = 1;
     uopt->wantTap6 = 1;
@@ -9602,11 +9603,9 @@ void handleType2Command(char argument)
             }
             break;
         case 'm':
-            SerialM.print(F("Line Filter: "));
-            uopt->wantVdsLineFilter = !uopt->wantVdsLineFilter;
             updateLineFilter();
-            SerialM.println(uopt->wantVdsLineFilter ? "on" : "off");
-            saveUserPrefs();
+            SerialM.print(F("Line Filter: automatic, now "));
+            SerialM.println(GBS::VDS_D_RAM_BYPS::read() ? "off (integer scale)" : "on (non-integer scale)");
             break;
         case 'n':
             SerialM.print(F("ADC gain++ : "));

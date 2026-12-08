@@ -1360,21 +1360,11 @@ section[name="alert"] {
                   <div class="gbs-icon">gradientbolt</div>
                   <div>intensity</div>
                 </button>
-                <button
-                  gbs-message="m"
-                  gbs-message-type="user"
-                  gbs-click="normal"
-                  gbs-toggle="vdsLineFilter"
-                  class="gbs-button gbs-button__control gbs-button__secondary"
-                >
-                  <div class="gbs-icon">power_input</div>
-                  <div>line filter</div>
-                </button>
               </div>
               <ul class="gbs-help">
                 <!-- prettier-ignore -->
                 <li>Scanlines only work with 240p sources, or 480i with Bob deinterlacing.</li>
-                <li>Line Filter eliminates blocky-pixel artifacts when upscaling beyond 480p, and is recommended.</li>
+                <li>The line filter is automatic: it smooths uneven line heights when the picture is scaled by a non-integer factor, and stays off at integer scales.</li>
               </ul>
               <div class="gbs-flex">
                 <button
@@ -1547,8 +1537,8 @@ section[name="alert"] {
                   <!-- prettier-ignore -->
                   <ul class="gbs-help">
                     <li>Some presets default to not using the entire vertical output resolution, leaving some lines black.</li>
-                    <li>With Full Height enabled, these presets will instead scale to fill more of the screen height.</li>
-                    <li>(This currently only affects 1920 x 1080)</li>
+                    <li>With Full Height off, sources are scaled by a whole number (for example 2x) where that fills most of the screen, which keeps every line the same height.</li>
+                    <li>With Full Height enabled, the picture is instead scaled to fill more of the screen height.</li>
                   </ul>
                 </td>
                 <td

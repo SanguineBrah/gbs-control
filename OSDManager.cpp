@@ -2,6 +2,7 @@
 #include "options.h"
 extern userOptions *uopt;
 extern void saveUserPrefs();
+extern void updateLineFilter();
 extern void shiftHorizontalRight();
 extern void shiftHorizontalLeft();
 extern void shiftVerticalDownIF();
@@ -71,8 +72,7 @@ bool osdLineFilter(OSDMenuConfig &config)
     config.barLength = 2;
     if (config.onChange) {
         uopt->wantVdsLineFilter = config.inc ? 1 : 0;
-        GBS::VDS_D_RAM_BYPS::write(!uopt->wantVdsLineFilter);
-        saveUserPrefs();
+        updateLineFilter(); // automatic, the setting is not used
     }
     if (uopt->wantVdsLineFilter == 1) {
         config.barActiveLength = 2;
