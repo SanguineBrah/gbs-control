@@ -1127,6 +1127,33 @@ static uint8_t pal15kLineStep = 0;
 // Loads the preset for scaling an RGB/HV source and applies the RGB/HV specific settings.
 // baseMode: 1-4 from rgbhvUpscaleBaseMode(), or 14 for the user's saved VGA upscale preset.
 // Leaves rto->videoStandardInput at 14 (scaling RGB/HV).
+// With RGB/HV the input formatter's frame period (VPERIOD_IF) doesn't count lines, so for the
+// deinterlacer's interlace check this stands in for it: the sync processor's line count alternates
+// between fields of an interlaced source (262/263 or 312/313, read as one less). It reads the count
+// on every call and decides over 200 ms windows; returns an even "line doubled" count for
+// interlaced (524, 624) and an odd one for progressive, as VPERIOD_IF gives them.
+uint16_t rgbhvInterlacePeriod()
+{
+    static uint16_t low = 0xffff, high = 0;
+    static unsigned long windowStart = 0;
+    static bool interlaced = false;
+    uint16_t lines = GBS::STATUS_SYNC_PROC_VTOTAL::read();
+    if (lines != 0) {
+        low = lines < low ? lines : low;
+        high = lines > high ? lines : high;
+    }
+    if (millis() - windowStart >= 200) {
+        if (high >= low) {
+            interlaced = high == low + 1;
+        }
+        low = 0xffff;
+        high = 0;
+        windowStart = millis();
+    }
+    bool pal = rgbhvUpscaleBase == 2;
+    return interlaced ? (pal ? 624 : 524) : (pal ? 623 : 523);
+}
+
 void applyRgbhvUpscalePreset(uint8_t baseMode)
 {
     rgbhvUpscaleBase = baseMode;
@@ -7201,8 +7228,11 @@ void runSyncWatcher()
         }
 
         if (rto->continousStableCounter >= 3) {
-            if ((rto->videoStandardInput == 1 || rto->videoStandardInput == 2) &&
-                !rto->outModeHdBypass && rto->noSyncCounter == 0) {
+            // 15 kHz sources, also by RGB/HV (scaled with the NTSC/PAL presets, e.g. an Amiga's
+            // VGA adapter): interlaced ones need the deinterlacer just the same
+            bool fifteenKhz = rto->videoStandardInput == 1 || rto->videoStandardInput == 2 ||
+                              (rto->videoStandardInput == 14 && (rgbhvUpscaleBase == 1 || rgbhvUpscaleBase == 2));
+            if (fifteenKhz && !rto->outModeHdBypass && rto->noSyncCounter == 0) {
                 // deinterlacer and scanline code
                 static uint8_t timingAdjustDelay = 0;
                 static uint8_t oddEvenWhenArmed = 0;
@@ -7210,6 +7240,9 @@ void runSyncWatcher()
 
                 if (rto->deinterlaceAutoEnabled) {
                     uint16_t VPERIOD_IF = GBS::VPERIOD_IF::read();
+                    if (rto->videoStandardInput == 14) {
+                        VPERIOD_IF = rgbhvInterlacePeriod();
+                    }
                     static uint8_t filteredLineCountMotionAdaptiveOn = 0, filteredLineCountMotionAdaptiveOff = 0;
                     static uint16_t VPERIOD_IF_OLD = VPERIOD_IF; // for glitch filter
 
