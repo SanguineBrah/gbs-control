@@ -1115,12 +1115,12 @@ uint8_t rgbhvUpscaleBaseMode(uint16_t sourceLines, float sourceRate)
 
 void setRgbhvUpscaleVPosition();
 
-// Loads the preset for scaling an RGB/HV source and applies the RGB/HV specific settings.
-// baseMode: 1-4 from rgbhvUpscaleBaseMode(), or 14 for the user's saved VGA upscale preset.
-// Leaves rto->videoStandardInput at 14 (scaling RGB/HV).
 // base preset family (videoStandardInput 1-4) of the active RGB/HV upscale; mode 14 hides it
 uint8_t rgbhvUpscaleBase = 0;
 
+// Loads the preset for scaling an RGB/HV source and applies the RGB/HV specific settings.
+// baseMode: 1-4 from rgbhvUpscaleBaseMode(), or 14 for the user's saved VGA upscale preset.
+// Leaves rto->videoStandardInput at 14 (scaling RGB/HV).
 void applyRgbhvUpscalePreset(uint8_t baseMode)
 {
     rgbhvUpscaleBase = baseMode;
@@ -1211,11 +1211,19 @@ void applyRgbhvUpscalePreset(uint8_t baseMode)
 // need 2 lines more to start the picture on their first active line (and to fit it whole at
 // 2.25x / 2.11x with Full Height on); 720x480 one line less to keep the top line out of the blanking.
 // 50 Hz presets (presetID 0x1x) show the 480 source lines in a taller frame; 8 centres them at
-// 1280x1024 and leaves the whole picture visible in the others.
+// 1280x1024 and leaves the whole picture visible in the others, 12 centres the 2x picture at
+// 1920x1080 (18 fills it at 2.25x with Full Height on), and 1280x720 is
+// switched to 1.5x so the picture fills it like the 60 Hz preset.
 void setRgbhvUpscaleVPosition()
 {
     uint16_t stop;
-    if (rto->presetID >= 0x10) {
+    if (rto->presetID == 0x13) { // 1280x720
+        // the preset's 1.25x is meant for 576 lines; 1.5x fills the height as at 60 Hz
+        GBS::VDS_VSCALE::write(683);
+        stop = 24;
+    } else if (rto->presetID == 0x15) { // 1920x1080
+        stop = uopt->wantFullHeight ? 18 : 12; // 2.25x fills the height, 2x is centred
+    } else if (rto->presetID >= 0x10) {
         stop = 8;
     } else if (rto->presetID == 0x05 || rto->presetID == 0x02) { // 1920x1080, 1280x1024
         stop = 25;
