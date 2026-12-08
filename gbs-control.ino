@@ -1182,6 +1182,14 @@ void applyRgbhvUpscalePreset(uint8_t baseMode)
         externalClockGenSyncInOutRate();
     }
 
+    if (baseMode == 2 && rto->presetID == 0x14) {
+        // 768x576 shows a 288p source 2x, filling the frame exactly, but its preset puts the picture
+        // 51 lines (25 source lines) high: the top is cut off and the bottom is empty. The other PAL
+        // presets place it within 2 lines. Only checked with RGB/HV, so only corrected here.
+        GBS::VDS_VB_ST::write(GBS::VDS_VB_ST::read() + 51);
+        GBS::VDS_VB_SP::write(GBS::VDS_VB_SP::read() + 51);
+    }
+
     if (baseMode == 3 || baseMode == 4) {
         // base preset was "3" / no line doubling
         // info: actually the position needs to be adjusted based on hor. freq or "h:" value (todo!)
