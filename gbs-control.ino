@@ -176,7 +176,7 @@ PersWiFiManager persWM(server, dnsServer);
 // Horizontal size and position for a known 15 kHz source (BBC Micro, Amiga), per output preset;
 // declared here for the function prototypes the Arduino build generates
 struct HorizontalPlacement {
-    uint16_t lineSamples;  // samples per line (x2, as PLLAD_MD) for the 4:3 TV shape (0: the preset's)
+    uint16_t lineSamples;  // samples per line (x2, as PLLAD_MD) for the picture's width (0: the preset's)
     uint16_t hscale;       // VDS_HSCALE (0: the preset's, 1023: bypassed)
     uint16_t ifStart;      // IF_HBIN_SP: where the input formatter starts the line (0: the preset's)
     uint16_t captureEnd;   // IF_HB_ST2 (0: the preset's)
@@ -184,7 +184,6 @@ struct HorizontalPlacement {
     uint16_t readEnd;      // (0: the preset's)
     uint16_t windowStart;  // VDS_DIS_HB_SP, VDS_DIS_HB_ST: display window
     uint16_t windowEnd;    // (0: the preset's)
-    bool adcRate;          // a lower lineSamples by the ADC clock too (else the input formatter scales down)
 };
 
 // feed the current measurement, get back the moving average
@@ -3918,7 +3917,9 @@ void setPlacementSampling(const HorizontalPlacement *p)
     placementPresetLineLength = GBS::IF_HSYNC_RST::read();
     placementScaledLine = 0;
     uint16_t md = p->lineSamples ? GBS::PLLAD_MD::read() : 0;
-    if (p->lineSamples > md || (p->adcRate && p->lineSamples < md)) {
+    // a shorter line by the ADC clock would make the deinterlacer lose the field order: shorter
+    // lines are scaled down by the input formatter instead
+    if (p->lineSamples > md) {
         GBS::PLLAD_MD::write(p->lineSamples);
         GBS::IF_HSYNC_RST::write(p->lineSamples / 2);
         GBS::IF_LINE_SP::write(p->lineSamples / 2 + 1 + 0x40);
@@ -4055,7 +4056,8 @@ void applyBbcMicroPlacement()
 // The motion adaptive deinterlacer puts an interlaced picture lower, as with the BBC.
 // Horizontally the line is sampled and read so that the 52 us an Amiga can fill keeps a TV's 4:3
 // shape at that scale, centred, where the presets allow it: 768x576 and 720x480 keep their 2x
-// (beyond 2x the scaler doubles some lines, and with the presets' memory clock it garbles).
+// (beyond 2x the scaler doubles some lines, and with the presets' memory clock it garbles), and
+// 1920x1080 fills the 16:9 width for a display set to 4:3, as near the TV's shape as it goes.
 struct Rgb15kPlacement {
     uint8_t presetID;
     int16_t down;          // output lines (VDS_VB), after the scale change
@@ -4071,8 +4073,11 @@ static const Rgb15kPlacement pal15kPlacements[] = {
     {0x12, 105, 42, 1024, 3, 683, 40, {1926, 0, 0, 0, 320, 2030, 370, 1870}},
     {0x13, 3, 26, 720, 2, 0, 0, {2048, 1023, 0, 0, 523, 1527, 624, 1465}},
     {0x14, 47, 49, 576, 2, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0}},
-    // 1920x1080: the input formatter's scale-down wraps the line before its end: the ADC samples slower
-    {0x15, 138, 42, 1080, 3, 683, 0, {1558, 1023, 0, 770, 216, 1250, 337, 996, true}},
+    // 1920x1080: 16:9 wide, for a display set to 4:3. A line at the preset's rate or longer is
+    // needed for the deinterlacer (a shorter one makes it lose the field order), and the input
+    // formatter's scale-down below 2400 wraps the line before its end in the line doubler: the
+    // narrowest steady picture, a little wider than the TV's 4:3 when the display squeezes it
+    {0x15, 138, 42, 1080, 3, 683, 0, {2400, 1023, 0, 1190, 83, 1117, 174, 1225}},
 };
 // NTSC: 240 lines (an Amiga's overscan reaches from line 21 to 261), at the presets' scale. It fills
 // 1280x960, 1280x720 and 720x480 exactly (visibleLines 0: the preset's display window).
@@ -4080,7 +4085,10 @@ static const Rgb15kPlacement ntsc15kPlacements[] = {
     {0x01, -23, 0, 0, 4, 0, 0, {0, 0, 0, 0, 495, 2527, 0, 0}}, // 1280x960
     {0x03, -12, 26, 720, 3, 0, 12, {0, 709, 0, 0, 579, 2000, 692, 2060}}, // 1280x720
     {0x04, -14, 0, 0, 2, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0}}, // 720x480
-    {0x05, -24, 42, 1080, 4, 0, 0, {2252, 1023, 180, 1060, 307, 1378, 420, 1345}},
+    // 1920x1080: 16:9 wide, for a display set to 4:3. The line memory ends a fixed distance after
+    // the read starts, so the line starts late (the left border is dropped) for the title-safe area
+    // to fit: the widest it can be, a little narrower than the TV's 4:3 when the display squeezes it
+    {0x05, -24, 42, 1080, 4, 0, 0, {2780, 1023, 404, 1380, 296, 1496, 374, 1377}},
 };
 
 const Rgb15kPlacement *rgb15kPlacementFor(uint8_t presetID)
