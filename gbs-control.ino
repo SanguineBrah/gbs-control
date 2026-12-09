@@ -184,6 +184,7 @@ struct HorizontalPlacement {
     uint16_t readEnd;      // (0: the preset's)
     uint16_t windowStart;  // VDS_DIS_HB_SP, VDS_DIS_HB_ST: display window
     uint16_t windowEnd;    // (0: the preset's)
+    bool adcRate;          // a lower lineSamples by the ADC clock too (else the input formatter scales down)
 };
 
 // feed the current measurement, get back the moving average
@@ -3917,7 +3918,7 @@ void setPlacementSampling(const HorizontalPlacement *p)
     placementPresetLineLength = GBS::IF_HSYNC_RST::read();
     placementScaledLine = 0;
     uint16_t md = p->lineSamples ? GBS::PLLAD_MD::read() : 0;
-    if (p->lineSamples > md) {
+    if (p->lineSamples > md || (p->adcRate && p->lineSamples < md)) {
         GBS::PLLAD_MD::write(p->lineSamples);
         GBS::IF_HSYNC_RST::write(p->lineSamples / 2);
         GBS::IF_LINE_SP::write(p->lineSamples / 2 + 1 + 0x40);
@@ -4053,8 +4054,8 @@ void applyBbcMicroPlacement()
 // those lines, so what the input formatter has left in memory above and below them doesn't show.
 // The motion adaptive deinterlacer puts an interlaced picture lower, as with the BBC.
 // Horizontally the line is sampled and read so that the 52 us an Amiga can fill keeps a TV's 4:3
-// shape at that scale, centred, where the frame buffer holds a line that long: not at 768x576
-// (it garbles: the preset's width is kept) or PAL 1920x1080 (the line wraps: the preset's).
+// shape at that scale, centred, where the frame buffer holds a line that long: not at 768x576 and
+// 720x480 (it garbles: the presets' width is kept).
 struct Rgb15kPlacement {
     uint8_t presetID;
     int16_t down;          // output lines (VDS_VB), after the scale change
@@ -4070,7 +4071,8 @@ static const Rgb15kPlacement pal15kPlacements[] = {
     {0x12, 105, 42, 1024, 3, 683, 40, {1926, 0, 0, 0, 320, 2030, 370, 1870}},
     {0x13, 3, 26, 720, 2, 0, 0, {2048, 1023, 0, 0, 523, 1527, 624, 1465}},
     {0x14, 47, 49, 576, 2, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0}},
-    {0x15, 138, 42, 1080, 3, 683, 0, {0, 0, 0, 0, 0, 0, 0, 0}},
+    // 1920x1080: the input formatter's scale-down wraps the line before its end: the ADC samples slower
+    {0x15, 138, 42, 1080, 3, 683, 0, {1558, 1023, 0, 770, 216, 1250, 337, 996, true}},
 };
 // NTSC: 240 lines (an Amiga's overscan reaches from line 21 to 261), at the presets' scale. It fills
 // 1280x960, 1280x720 and 720x480 exactly (visibleLines 0: the preset's display window).
