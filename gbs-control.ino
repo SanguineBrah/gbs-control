@@ -4050,14 +4050,16 @@ void applyBbcMicroPlacement()
 
 // Other PAL 15 kHz RGB sources (the Amiga): all 288 lines that can
 // carry a picture (an Amiga's overscan reaches from line 26 to 312 of its frame) are shown whole and
-// centred, at an integer scale: 3x at 1280x1024 and 1920x1080, where the presets' 4x crops the top
-// and bottom of the overscan, and 2x at 1280x720 and 768x576. The display window is closed around
+// centred, at an integer scale: 3x at 1280x1024, where the preset's 4x crops the top and bottom of
+// the overscan, and 2x at 1280x720 and 768x576. The display window is closed around
 // those lines, so what the input formatter has left in memory above and below them doesn't show.
 // The motion adaptive deinterlacer puts an interlaced picture lower, as with the BBC.
 // Horizontally the line is sampled and read so that the 52 us an Amiga can fill keeps a TV's 4:3
 // shape at that scale, centred, where the presets allow it: 768x576 and 720x480 keep their 2x
-// (beyond 2x the scaler doubles some lines, and with the presets' memory clock it garbles), and
-// 1920x1080 fills the 16:9 width for a display set to 4:3, as near the TV's shape as it goes.
+// (beyond 2x the scaler doubles some lines, and with the presets' memory clock it garbles).
+// 1920x1080 is for a display set to 4:3 (it squeezes the 16:9 width): 4x like the preset, so the
+// title-safe area is whole but the overscan's top and bottom are cut, and the line is widened by
+// VDS_HSCALE to the TV's shape once squeezed. PAL and NTSC are then the same height.
 struct Rgb15kPlacement {
     uint8_t presetID;
     int16_t down;          // output lines (VDS_VB), after the scale change
@@ -4067,17 +4069,18 @@ struct Rgb15kPlacement {
     uint16_t vscale;       // VDS_VSCALE (0: the preset's)
     uint8_t ifBlankStop;   // IF_VB_SP (0: the preset's), where the input formatter starts the frame
     HorizontalPlacement h;
+    bool fastMemory;       // SDRAM at 162 MHz: at 1080p the scaler and the deinterlacer together need it
 };
 static const Rgb15kPlacement pal15kPlacements[] = {
     // 1280x1024: the preset's input formatter starts the frame after the top of the overscan
     {0x12, 105, 42, 1024, 3, 683, 40, {1926, 0, 0, 0, 320, 2030, 370, 1870}},
     {0x13, 3, 26, 720, 2, 0, 0, {2048, 1023, 0, 0, 523, 1527, 624, 1465}},
     {0x14, 47, 49, 576, 2, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0}},
-    // 1920x1080: 16:9 wide, for a display set to 4:3. A line at the preset's rate or longer is
-    // needed for the deinterlacer (a shorter one makes it lose the field order), and the input
-    // formatter's scale-down below 2400 wraps the line before its end in the line doubler: the
-    // narrowest steady picture, a little wider than the TV's 4:3 when the display squeezes it
-    {0x15, 138, 42, 1080, 3, 683, 0, {2400, 1023, 0, 1190, 83, 1117, 174, 1225}},
+    // 1920x1080: a line shorter than the preset's makes the deinterlacer lose the field order, so
+    // the ADC keeps its rate; the input formatter scales down (at the preset's width VDS_HSCALE
+    // garbles the picture) and VDS_HSCALE widens. A later line start (ifStart) would bring the
+    // line doubler's wrap into the picture, so the read window centres it
+    {0x15, -17, 0, 0, 4, 0, 0, {2400, 879, 312, 1190, 12, 1092, 150, 1262}, true},
 };
 // NTSC: 240 lines (an Amiga's overscan reaches from line 21 to 261), at the presets' scale. It fills
 // 1280x960, 1280x720 and 720x480 exactly (visibleLines 0: the preset's display window).
@@ -4085,10 +4088,9 @@ static const Rgb15kPlacement ntsc15kPlacements[] = {
     {0x01, -23, 0, 0, 4, 0, 0, {0, 0, 0, 0, 495, 2527, 0, 0}}, // 1280x960
     {0x03, -12, 26, 720, 3, 0, 12, {0, 709, 0, 0, 579, 2000, 692, 2060}}, // 1280x720
     {0x04, -14, 0, 0, 2, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0}}, // 720x480
-    // 1920x1080: 16:9 wide, for a display set to 4:3. The line memory ends a fixed distance after
-    // the read starts, so the line starts late (the left border is dropped) for the title-safe area
-    // to fit: the widest it can be, a little narrower than the TV's 4:3 when the display squeezes it
-    {0x05, -24, 42, 1080, 4, 0, 0, {2780, 1023, 404, 1380, 296, 1496, 374, 1377}},
+    // 1920x1080: the line memory ends a fixed distance after the read starts, so the line starts
+    // late (the left border is dropped) for the title-safe area to fit before VDS_HSCALE widens it
+    {0x05, -24, 42, 1080, 4, 0, 0, {2780, 951, 404, 1380, 251, 1451, 338, 1417}, true},
 };
 
 const Rgb15kPlacement *rgb15kPlacementFor(uint8_t presetID)
@@ -4134,6 +4136,16 @@ void applyPlacementSampling()
     if (pal != nullptr) {
         placementSource = PlacementRgb15k;
         setPlacementSampling(&pal->h);
+        if (pal->fastMemory) {
+            // the programming guide's 162 MHz settings; the SDRAM is reset later in the load.
+            // At 129.6 MHz an interlaced picture gets flickering dots where its lines change
+            GBS::PLL_MS::write(3);
+            GBS::MEM_INTER_DLYCELL_SEL::write(1);
+            GBS::MEM_CLK_DLYCELL_SEL::write(0);
+            GBS::MEM_FBK_CLK_DLYCELL_SEL::write(0);
+            GBS::MEM_ADR_DLY_REG::write(0);
+            GBS::MEM_CLK_DLY_REG::write(0);
+        }
     }
 }
 
