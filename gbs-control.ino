@@ -4054,8 +4054,8 @@ void applyBbcMicroPlacement()
 // those lines, so what the input formatter has left in memory above and below them doesn't show.
 // The motion adaptive deinterlacer puts an interlaced picture lower, as with the BBC.
 // Horizontally the line is sampled and read so that the 52 us an Amiga can fill keeps a TV's 4:3
-// shape at that scale, centred, where the frame buffer holds a line that long: not at 768x576 and
-// 720x480 (it garbles: the presets' width is kept).
+// shape at that scale, centred, where the presets allow it: 768x576 and 720x480 keep their 2x
+// (beyond 2x the scaler doubles some lines, and with the presets' memory clock it garbles).
 struct Rgb15kPlacement {
     uint8_t presetID;
     int16_t down;          // output lines (VDS_VB), after the scale change
@@ -4079,7 +4079,7 @@ static const Rgb15kPlacement pal15kPlacements[] = {
 static const Rgb15kPlacement ntsc15kPlacements[] = {
     {0x01, -23, 0, 0, 4, 0, 0, {0, 0, 0, 0, 495, 2527, 0, 0}}, // 1280x960
     {0x03, -12, 26, 720, 3, 0, 12, {0, 709, 0, 0, 579, 2000, 692, 2060}}, // 1280x720
-    {0x04, -14, 0, 0, 2, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0}},   // 720x480
+    {0x04, -14, 0, 0, 2, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0}}, // 720x480
     {0x05, -24, 42, 1080, 4, 0, 0, {2252, 1023, 180, 1060, 307, 1378, 420, 1345}},
 };
 
