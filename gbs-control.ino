@@ -8457,6 +8457,9 @@ void loadDefaultUserOptions()
     uopt->enableFrameTimeLock = 0; // permanently adjust frame timing to avoid glitch vertical bar. does not work on all displays!
     uopt->presetSlot = 'A';          //
     uopt->frameTimeLockMethod = 0; // compatibility with more displays
+    // off: auto gain starts well above the fixed gain (AUTO_GAIN_INIT 0x48 vs 0x7B) and only backs
+    // off when it sees full-scale white, so a source that opens on dark content stays too bright
+    // and clips until then; the fixed gain suits sources at the standard 0.7 V (upstream #631)
     uopt->enableAutoGain = 0;
     uopt->wantScanlines = 0;
     uopt->wantOutputComponent = 0;
