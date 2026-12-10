@@ -1445,6 +1445,7 @@ void setRgbhvUpscaleHPosition(int16_t extra)
         case 0x04: shift = -11; break;  // 720x480
         case 0x05: shift = 39; break;   // 1920x1080
         // 50 Hz presets, measured with VESA 640x480 timing at 50 Hz
+        case 0x11: shift = 26; break;   // 1280x960
         case 0x12: shift = 31; break;   // 1280x1024
         case 0x13: shift = -132; break; // 1280x720
         case 0x14: shift = 11; break;   // 768x576
@@ -1524,6 +1525,8 @@ static const RgbhvOutputArea rgbhvOutputAreas[] = {
     {0x03, 26, 720, 2, 23, 0},    // 1280x720
     {0x04, 32, 480, 0, 22, 0},    // 720x480
     {0x05, 42, 1080, 0, 25, 0},   // 1920x1080
+    // 1280x960 50 Hz (Match Preset off): a 1001-line frame, see setRgbhvUpscaleGeometry()
+    {0x11, 39, 960, 33, 8, 5},
     {0x12, 42, 1024, 42, 8, 5},   // 1280x1024 50 Hz
     {0x13, 26, 720, -5, 24, 8},   // 1280x720 50 Hz
     {0x14, 50, 576, 16, 8, 6},    // 768x576
@@ -1607,6 +1610,9 @@ void setRgbhvUpscaleWidth(uint16_t picture, uint16_t hActive, int16_t offset)
             k = 0, outWidth = 1920, units = 725, dataStart = 42, lineUnits = 2328;
             break;
         // 50 Hz presets: k = 307.2 x the output pixels of a source line at scale 512
+        case 0x11: // 1280x960 (same sampling and output clock as 1280x1024, 1.28 units a pixel)
+            k = 547700, outWidth = 1280, units = 1280, dataStart = 28, lineUnits = 2279;
+            break;
         case 0x12: // 1280x1024 (displays sample it as VESA's 1688 pixels a line)
             k = 584294, outWidth = 1280, units = 1198, dataStart = 28, lineUnits = 2279;
             break;
@@ -1627,6 +1633,10 @@ void setRgbhvUpscaleWidth(uint16_t picture, uint16_t hActive, int16_t offset)
         // for a 4:3 picture filling the height (770): open it to that, clear of HSync
         GBS::VDS_DIS_HB_SP::write(452);
         GBS::VDS_DIS_HB_ST::write(2580);
+    } else if (rto->presetID == 0x11) {
+        // the 1280x960 50 Hz preset's window is 1234 of the 1280 pixels: open it, clear of HSync
+        GBS::VDS_DIS_HB_SP::write(470);
+        GBS::VDS_DIS_HB_ST::write(2140);
     }
     // the preset's window (shifting can widen it) bounds the closed one
     int32_t windowStart = GBS::VDS_DIS_HB_SP::read(), windowEnd = GBS::VDS_DIS_HB_ST::read();
@@ -1828,14 +1838,46 @@ bool setRgbhvUpscaleGeometry()
     // wrapping at the frame's end (a move past the read start used to be skipped, leaving the
     // picture where the preset put it)
     moveVdsReadStart(shift);
+    {
+        // the memory read's vertical blank (VDS_VB_ST to VDS_VB_SP, 13 lines in the presets) ends
+        // a picture about 45 lines after the read start: in a frame little taller than the
+        // picture it cut the bottom (IBM MDA filling 1920x1080 lost its last 3 lines). One line
+        // of blank is enough
+        uint16_t rst = GBS::VDS_VSYNC_RST::read(), sp = GBS::VDS_VB_SP::read();
+        if (picture + 60 > rst + 1) {
+            GBS::VDS_VB_ST::write(sp > 0 ? sp - 1 : rst);
+        }
+    }
     if (picture + 8 < window) {
-        // blank the rest; a few lines of slack keep sources that sit slightly off-centre whole
+        // blank the rest; a few lines of slack keep sources that sit slightly off-centre whole.
+        // Below a known timing's picture one (720x400 at 720x480 needs it for its last line), none
+        // at 1280x960 50 Hz (its window shows a line more): from the second line after the
+        // picture on, the memory shows leftovers (IBM MDA had specks in the 3 lines after it)
+        uint8_t below = known < 0 ? 4 : (rto->presetID == 0x11 ? 0 : 1);
         GBS::VDS_DIS_VB_SP::write(pictureStart - 1 - 4);
-        GBS::VDS_DIS_VB_ST::write(pictureStart + picture + 4);
+        GBS::VDS_DIS_VB_ST::write(pictureStart + picture + below);
     } else if (GBS::VDS_DIS_VB_ST::read() < area->visibleStart + window) {
         // the 768x576 preset's window ends 36 lines early (it shows 540 of 576)
         uint16_t end = area->visibleStart + window, last = GBS::VDS_VSYNC_RST::read() - 1;
         GBS::VDS_DIS_VB_ST::write(end < last ? end : last);
+    }
+    if (picture + 8 >= window && GBS::VDS_DIS_VB_SP::read() + 1 > area->visibleStart) {
+        // a picture filling the screen starts on its first active line: the 1280x720 50 Hz
+        // preset's window opened a line later (VGA at 50 Hz lost its top line)
+        GBS::VDS_DIS_VB_SP::write(area->visibleStart - 1);
+    }
+    if (rto->presetID == 0x11 && picture > 954) {
+        // the memory read starts a picture 954 lines after its vertical blank start (VDS_VB_ST), and
+        // needs at least a line of that blank: of this preset's 1001-line frame 954 lines can carry
+        // the picture. A taller one (2x of 480 lines) keeps its integer scale and loses 6 lines:
+        // its first source line (the input formatter starts one line later) and its last two. The
+        // 954 lines are centred on the frame's active lines (42 to 1000)
+        GBS::IF_VB_SP::write(GBS::IF_VB_SP::read() + 1);
+        GBS::IF_VB_ST::write(GBS::IF_VB_ST::read() + 1);
+        GBS::VDS_VB_SP::write(998);
+        GBS::VDS_VB_ST::write(997);
+        GBS::VDS_DIS_VB_SP::write(43);
+        GBS::VDS_DIS_VB_ST::write(999);
     }
     SerialM.printf("source %u lines %.1f Hz: %u active, scale %s\n", lines, rate, active,
                    factor == 2 ? "2x" : (factor == 1 ? "1x" : "fill"));
@@ -4507,7 +4549,7 @@ static const Rgb15kPlacement pal15kPlacements[] = {
     // 1280x960 (Match Preset off): 3x like 1280x1024, the line widened to the TV's shape at 864
     // lines (1152 pixels) and centred; the display window starts after the memory's leftover of
     // the previous line
-    {0x11, 67, 36, 960, 3, 683, 40, {0, 643, 119, 0, 398, 2049, 506, 2052}},
+    {0x11, 73, 42, 960, 3, 683, 40, {0, 643, 119, 0, 398, 2049, 506, 2052}},
     // 1280x720: VDS_HSCALE is bypassed and can't narrow the line: it is about 13% wider than the
     // TV's shape
     {0x13, 3, 26, 720, 2, 0, 0, {0, 1023, 0, 0, 450, 1454, 560, 1530}},
