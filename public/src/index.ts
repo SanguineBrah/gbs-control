@@ -586,6 +586,9 @@ const serial = (funcs: (() => Promise<any>)[]) =>
 
 /** helpers */
 
+const escapeHtml = (text: string) =>
+  text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
 const toggleHelp = () => {
   let help = GBSStorage.read("help") || false;
 
@@ -728,25 +731,44 @@ const readLocalFile = (file: File) => {
 /** backup / restore */
 
 const doBackup = () => {
-  let backupFiles: string[];
+  // names only a corrupted file system makes (anything but printable ASCII) can't be fetched or
+  // restored by name: leave those files out, and any that fail to download, and say which
+  const backupFiles: string[] = [];
+  const left: string[] = [];
   let done = 0;
   let total = 0;
   fetch("/spiffs/dir")
     .then((r) => r.json())
     .then((files: string[]) => {
-      backupFiles = files;
-      total = files.length;
-      const funcs = files.map((path: string) => () => {
-        return fetch(`/spiffs/download?file=${path}&${+new Date()}`).then(
-          (response) => {
+      if (!Array.isArray(files)) {
+        throw new Error("The board is busy (low memory): try again");
+      }
+      const readable = files.filter((path) => /^[\x20-\x7e]+$/.test(path));
+      left.push(...files.filter((path) => readable.indexOf(path) < 0));
+      total = readable.length;
+      const funcs = readable.map((path: string) => () => {
+        return fetch(
+          `/spiffs/download?file=${encodeURIComponent(path)}&${+new Date()}`
+        )
+          .then((response) => checkFetchResponseStatus(response).arrayBuffer())
+          .then(
+            (data) => {
+              backupFiles.push(path);
+              return [data];
+            },
+            () => {
+              left.push(path);
+              return [];
+            }
+          )
+          .then((data) => {
+            done++;
             GBSControl.ui.progressBackup.setAttribute(
               "gbs-progress",
               `${done}/${total}`
             );
-            done++;
-            return checkFetchResponseStatus(response) && response.arrayBuffer();
-          }
-        );
+            return data;
+          });
       });
 
       return serial(funcs);
@@ -781,6 +803,17 @@ const doBackup = () => {
         `gbs-control.backup-${+new Date()}.bin`
       );
       GBSControl.ui.progressBackup.setAttribute("gbs-progress", ``);
+      if (left.length) {
+        gbsAlert(
+          `Not in the backup (damaged or unreadable):\n${left
+            .map((path) => JSON.stringify(path))
+            .join("\n")}`
+        ).catch(() => {});
+      }
+    })
+    .catch((error: Error) => {
+      GBSControl.ui.progressBackup.setAttribute("gbs-progress", ``);
+      gbsAlert(`Backup failed: ${error.message}`).catch(() => {});
     });
 };
 
@@ -950,21 +983,22 @@ const wifiScanSSID = () => {
     .then((result) => {
       GBSControl.scanSSIDDone = false;
       return result.length
-        ? result
-            .split("\n")
-            .map((line) => line.split(","))
-            .map(([strength, encripted, ssid]) => {
-              return { strength, encripted, ssid };
-            })
+        ? result.split("\n").map((line) => {
+            // strength,encrypted,SSID: the SSID is the rest, commas and all
+            const [strength, encrypted] = line.split(",", 2);
+            const ssid = line.split(",").slice(2).join(",");
+            return { strength, encripted: encrypted === "1", ssid };
+          })
         : [];
     })
     .then((ssids) => {
       return ssids.reduce((acc, ssid) => {
-        return `${acc}<tr gbs-ssid="${ssid.ssid}">
+        // network names are anyone's text: escape them
+        return `${acc}<tr gbs-ssid="${escapeHtml(ssid.ssid)}">
         <td class="gbs-icon" style="opacity:${
           parseInt(ssid.strength, 10) / 100
         }">wifi</td>
-        <td>${ssid.ssid}</td>
+        <td>${escapeHtml(ssid.ssid)}</td>
         <td class="gbs-icon">${ssid.encripted ? "lock" : "lock_open"}</td>
       </tr>`;
       }, "");

@@ -10541,6 +10541,32 @@ void initApSsid()
     snprintf(ap_ssid_buf, sizeof(ap_ssid_buf), AP_SSID_BASE "-%02X%02X", mac[4], mac[5]);
 }
 
+// A JSON string literal for text the firmware doesn't choose (file and network names): quotes,
+// backslashes and control characters escaped. With asciiOnly, bytes from 0x7F up become \u00XX
+// too, so the JSON stays valid whatever the bytes (a corrupted file system gives names that
+// aren't UTF-8) and the web UI can tell such names apart.
+String jsonString(const String &text, bool asciiOnly)
+{
+    String out;
+    out.reserve(text.length() + 2);
+    out += '"';
+    for (unsigned int i = 0; i < text.length(); i++) {
+        uint8_t c = text[i];
+        if (c == '"' || c == '\\') {
+            out += '\\';
+            out += (char)c;
+        } else if (c < 0x20 || (asciiOnly && c >= 0x7f)) {
+            char escaped[7];
+            snprintf(escaped, sizeof(escaped), "\\u%04x", c);
+            out += escaped;
+        } else {
+            out += (char)c;
+        }
+    }
+    out += '"';
+    return out;
+}
+
 void startWebserver()
 {
     initApSsid();
@@ -10846,10 +10872,11 @@ void startWebserver()
             if (params > 0) {
                 request->send(SPIFFS, request->getParam(0)->value(), String(), true);
             } else {
-                request->send(200, "application/json", "false");
+                request->send(400, "application/json", "false");
             }
         } else {
-            request->send(200, "application/json", "false");
+            // an error status, not 200: a backup took the answer for the file's contents
+            request->send(503, "application/json", "false");
         }
     });
 
@@ -10859,9 +10886,8 @@ void startWebserver()
             String output = "[";
 
             while (dir.next()) {
-                output += "\"";
-                output += dir.fileName();
-                output += "\",";
+                output += jsonString(dir.fileName(), true);
+                output += ",";
                 delay(1); // wifi stack
             }
 
@@ -10883,7 +10909,7 @@ void startWebserver()
         WiFiMode_t wifiMode = WiFi.getMode();
         // apSsid: the hotspot name this board uses in AP mode (unique per board)
         String apField = String(",\"apSsid\":\"") + ap_ssid + "\"}";
-        request->send(200, "application/json", wifiMode == WIFI_AP ? String("{\"mode\":\"ap\"") + apField : "{\"mode\":\"sta\",\"ssid\":\"" + WiFi.SSID() + "\"" + apField);
+        request->send(200, "application/json", wifiMode == WIFI_AP ? String("{\"mode\":\"ap\"") + apField : "{\"mode\":\"sta\",\"ssid\":" + jsonString(WiFi.SSID(), false) + apField);
     });
 
     server.on("/gbs/restore-filters", HTTP_GET, [](AsyncWebServerRequest *request) {
