@@ -4018,17 +4018,25 @@ uint32_t getPllRate()
 // Only applies while VSCALE still has the preset's value, so the special cases that set their own
 // scale (24 kHz sources, 70 Hz VGA, custom presets) are left alone. The 960p, PAL 1024p and PAL
 // 1080p presets are already integer (2x of the line-doubled source).
+// Force 60 Hz loads the NTSC 960p and 720p presets for a PAL source: their 4x and 3x of 240 lines
+// would make 288 lines 1152 and 864 tall, cropped to the screen. PAL gets 3x and 2x there, as on
+// its own 1024p and 720p presets.
+// with it the NTSC presets' input formatter starts the frame 20 line-doubled lines later, where
+// PAL's picture starts after VSync
+#define PAL_FORCE60_FRAME_START 20
 struct IntegerHeightPreset {
     uint8_t presetID;
     uint8_t videoStandardInput; // 0: any
     uint16_t presetVscale;
     uint16_t pictureLines;      // output lines of the picture at the integer scale
-    bool bypass;                // 1x: bypass the vertical scaler, else VDS_VSCALE 512 (2x)
+    uint16_t vscale;            // VDS_VSCALE for the integer scale: 512 2x, 683 1.5x; 0: bypass, 1x
 };
 static const IntegerHeightPreset integerHeightPresets[] = {
-    {0x05, 0, 455, 960, false}, // NTSC 1920x1080: 4x 240p, 2x 480p
-    {0x02, 0, 485, 960, false}, // NTSC 1280x1024: 4x 240p, 2x 480p
-    {0x13, 2, 819, 576, true},  // PAL 1280x720, 288p sources: 2x
+    {0x05, 0, 455, 960, 512}, // NTSC 1920x1080: 4x 240p, 2x 480p
+    {0x02, 0, 485, 960, 512}, // NTSC 1280x1024: 4x 240p, 2x 480p
+    {0x13, 2, 819, 576, 0},   // PAL 1280x720, 288p sources: 2x
+    {0x01, 2, 512, 864, 683}, // NTSC 1280x960, PAL forced to 60 Hz: 3x
+    {0x03, 2, 683, 576, 0},   // NTSC 1280x720, PAL forced to 60 Hz: 2x
 };
 
 bool integerHeightActive()
@@ -4036,24 +4044,32 @@ bool integerHeightActive()
     return !uopt->wantFullHeight && !rto->isCustomPreset;
 }
 
-void applyIntegerHeight()
+// the entry for the loaded preset and source, if its preset scale is still in place
+const IntegerHeightPreset *integerHeightPresetFor()
 {
     if (!integerHeightActive()) {
-        return;
+        return nullptr;
     }
     bool rgbhv = rto->videoStandardInput == 14 || rgbhvUpscaleLoading;
     uint8_t mode = rgbhv ? rgbhvUpscaleBase : rto->videoStandardInput;
     if (rgbhv && mode == 3) {
-        return; // setRgbhvUpscaleGeometry() handles these
+        return nullptr; // setRgbhvUpscaleGeometry() handles these
     }
-    const IntegerHeightPreset *p = nullptr;
     for (const IntegerHeightPreset &e : integerHeightPresets) {
         if (e.presetID == rto->presetID && (e.videoStandardInput == 0 || e.videoStandardInput == mode)) {
-            p = &e;
-            break;
+            if (GBS::VDS_VSCALE::read() != e.presetVscale || GBS::VDS_VSCALE_BYPS::read()) {
+                return nullptr;
+            }
+            return &e;
         }
     }
-    if (p == nullptr || GBS::VDS_VSCALE::read() != p->presetVscale || GBS::VDS_VSCALE_BYPS::read()) {
+    return nullptr;
+}
+
+void applyIntegerHeight()
+{
+    const IntegerHeightPreset *p = integerHeightPresetFor();
+    if (p == nullptr) {
         return;
     }
     uint16_t activeStart = GBS::VDS_DIS_VB_SP::read();
@@ -4063,10 +4079,10 @@ void applyIntegerHeight()
     }
     uint16_t margin = (activeEnd - activeStart - p->pictureLines) / 2;
 
-    if (p->bypass) {
+    if (p->vscale == 0) {
         GBS::VDS_VSCALE_BYPS::write(1);
     } else {
-        GBS::VDS_VSCALE::write(512);
+        GBS::VDS_VSCALE::write(p->vscale);
     }
     // moving the memory read start down moves the picture down by as many output lines
     GBS::VDS_VB_ST::write(GBS::VDS_VB_ST::read() + margin);
@@ -4076,7 +4092,7 @@ void applyIntegerHeight()
     const uint16_t slack = margin > 4 ? 4 : margin;
     GBS::VDS_DIS_VB_SP::write(activeStart + margin - 1 - slack);
     GBS::VDS_DIS_VB_ST::write(activeStart + margin + p->pictureLines + slack);
-    SerialM.println(p->bypass ? F("integer height: 1x") : F("integer height: 2x"));
+    SerialM.println(p->vscale == 0 ? F("integer height: 1x") : p->vscale == 512 ? F("integer height: 2x") : F("integer height: 1.5x"));
 }
 
 // The BBC Micro (6845 CRTC timing): RGB with composite sync, 312-line fields at 50 Hz (312.5 with
@@ -4359,6 +4375,14 @@ static const Rgb15kPlacement pal15kPlacements[] = {
     // formatter starts the frame later rather than the memory read (a later VDS_VB blanks the
     // bottom lines)
     {0x15, 0, 0, 0, 4, 0, 39, {0, 1022, 271, 0, 62, 1142, 142, 1162}, true},
+    // Force 60 Hz loads the NTSC presets. 1280x960 and 1280x720 are 3x and 2x
+    // (applyIntegerHeight()), the line narrowed to the TV's shape for that height (1141 and 768
+    // pixels) and centred, the display window closed on it
+    {0x01, 0, 0, 0, 3, 0, 0, {0, 569, 0, 0, 579, 2611, 720, 2491}},
+    {0x03, 0, 0, 0, 2, 0, 0, {0, 872, 0, 0, 691, 2153, 809, 1953}},
+    // 1920x1080: 4x, 270 of the 288 lines as on PAL's own 1080p preset, NTSC's line: about 12%
+    // narrower than PAL's shape (widening it more breaks up the memory fetch)
+    {0x05, -96, 42, 1080, 4, 0, 0, {0, 871, 280, 0, 201, 1600, 287, 1483}, true},
 };
 // NTSC: 240 lines (an Amiga's overscan reaches from line 21 to 261), at the presets' scale. It fills
 // 1280x960, 1280x720 and 720x480 exactly (visibleLines 0: the preset's display window); 1920x1080
@@ -4921,12 +4945,17 @@ void doPostPresetLoadSteps()
 
     if (rto->presetIsPalForce60) {
         if (GBS::GBS_OPTION_PALFORCED60_ENABLED::read() != 1) {
-            SerialM.println(F("pal forced 60hz: apply vshift"));
-            uint16_t vshift = 56; // default shift
-            if (rto->presetID == 0x5) {
+            uint16_t vshift = 56; // default shift: 240 of the 288 lines on the NTSC scale
+            if (integerHeightPresetFor() != nullptr) {
+                // applyIntegerHeight() fits all 288 lines: start the frame where PAL presets do
+                SerialM.println(F("pal forced 60hz: integer height"));
+                GBS::IF_VB_SP::write(GBS::IF_VB_SP::read() + PAL_FORCE60_FRAME_START);
+            } else if (rto->presetID == 0x5) {
+                SerialM.println(F("pal forced 60hz: apply vshift"));
                 GBS::IF_VB_SP::write(4);
             } // out 1080p
             else {
+                SerialM.println(F("pal forced 60hz: apply vshift"));
                 GBS::IF_VB_SP::write(GBS::IF_VB_SP::read() + vshift);
             }
             GBS::IF_VB_ST::write(GBS::IF_VB_SP::read() - 2);
