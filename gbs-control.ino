@@ -1376,7 +1376,7 @@ void applyRgbhvUpscalePreset(uint8_t baseMode)
 
         float sfr = getSourceFieldRate(0);
         if (setRgbhvUpscaleGeometry()) {
-            // 60 Hz family presets: scale and position computed from the source timing
+            // scale and position computed from the source timing
         } else if (sfr >= 69.0) {
             SerialM.println("source >= 70Hz");
             // increase vscale; vscale -= 57 seems to hit magic factor often
@@ -1437,9 +1437,6 @@ void setRgbhvUpscaleVPosition()
 // 1280x960/1024 and 720p, 0.7 at 1920x1080), measured with VESA 640x480 at 60 Hz.
 void setRgbhvUpscaleHPosition(int16_t extra)
 {
-    if (rto->presetID >= 0x10) {
-        return; // 50 Hz: no common source to align to
-    }
     int16_t shift;
     switch (rto->presetID) {
         case 0x01: shift = 9; break;    // 1280x960
@@ -1447,6 +1444,11 @@ void setRgbhvUpscaleHPosition(int16_t extra)
         case 0x03: shift = 69; break;   // 1280x720
         case 0x04: shift = -11; break;  // 720x480
         case 0x05: shift = 39; break;   // 1920x1080
+        // 50 Hz presets, measured with VESA 640x480 timing at 50 Hz
+        case 0x12: shift = 31; break;   // 1280x1024
+        case 0x13: shift = -132; break; // 1280x720
+        case 0x14: shift = 11; break;   // 768x576
+        case 0x15: shift = -142; break; // 1920x1080
         default: return;
     }
     shift += extra;
@@ -1480,6 +1482,7 @@ static const RgbhvSourceTiming rgbhvSourceTimings[] = {
     {445, 85, 0, 350, 63, 577, 769},  // VESA 640x350@85
     {501, 71, -1, 400, 67, 598, 714}, // Atari ST high resolution (mono) 640x400@71
     {364, 60, 0, 350, 10, 548, 860},  // IBM EGA 640x350@60, 21.8 kHz
+    {370, 50, 0, 350, 23, 571, 816},  // IBM MDA 720x350@50, 18.4 kHz (from its CRTC set-up; standard: 19)
 };
 
 // index into rgbhvSourceTimings, -1 if the timing isn't known
@@ -1507,14 +1510,24 @@ struct RgbhvOutputArea {
     uint8_t presetID;
     uint16_t visibleStart; // first active line of the output standard (VDS line counter)
     uint16_t visibleLines;
-    uint8_t pictureOffset; // first picture line minus VDS_DIS_VB_SP, with the stop above
+    int16_t pictureOffset; // first picture line minus VDS_DIS_VB_SP, with the stop below
+    uint8_t stop;          // input vertical stop (IF_VB_SP) for a source 35 lines from VSync to its picture
+    int8_t fillLift;       // output lines a picture scaled to fill comes out lower than an integer scaled one
 };
+// The 50 Hz presets (for 576p) have their own timings: an IBM MDA (720x350@50) or VGA timing at
+// 50 Hz on the 60 Hz presets comes out at 50 Hz with the 60 Hz line length, which displays and
+// capture cards sample as their 50 Hz standard (1280x720 at 37.5 kHz as 1980 pixels a line, not
+// 1650): 1.2x wide and off-centre. Measured with VESA 640x480 timing at 50 Hz.
 static const RgbhvOutputArea rgbhvOutputAreas[] = {
-    {0x01, 40, 960, 2},  // 1280x960
-    {0x02, 42, 1024, 0}, // 1280x1024
-    {0x03, 26, 720, 2},  // 1280x720
-    {0x04, 32, 480, 0},  // 720x480
-    {0x05, 42, 1080, 0}, // 1920x1080
+    {0x01, 40, 960, 2, 23, 0},    // 1280x960
+    {0x02, 42, 1024, 0, 25, 0},   // 1280x1024
+    {0x03, 26, 720, 2, 23, 0},    // 1280x720
+    {0x04, 32, 480, 0, 22, 0},    // 720x480
+    {0x05, 42, 1080, 0, 25, 0},   // 1920x1080
+    {0x12, 42, 1024, 42, 8, 5},   // 1280x1024 50 Hz
+    {0x13, 26, 720, -5, 24, 8},   // 1280x720 50 Hz
+    {0x14, 50, 576, 16, 8, 6},    // 768x576
+    {0x15, 42, 1080, 25, 12, 6},  // 1920x1080 50 Hz
 };
 
 // Display window from a picture's first pixel (VDS units) and width (output pixels): 4 pixels of
@@ -1593,8 +1606,27 @@ void setRgbhvUpscaleWidth(uint16_t picture, uint16_t hActive, int16_t offset)
         case 0x05: // 1920x1080
             k = 0, outWidth = 1920, units = 725, dataStart = 42, lineUnits = 2328;
             break;
+        // 50 Hz presets: k = 307.2 x the output pixels of a source line at scale 512
+        case 0x12: // 1280x1024 (displays sample it as VESA's 1688 pixels a line)
+            k = 584294, outWidth = 1280, units = 1198, dataStart = 28, lineUnits = 2279;
+            break;
+        case 0x13: // 1280x720
+            k = 657408, outWidth = 1280, units = 1099, dataStart = 32, lineUnits = 2352;
+            break;
+        case 0x14: // 768x576 (4:3 is 768 pixels)
+            k = 261120, outWidth = 768, units = 2740, dataStart = 34, lineUnits = 2328;
+            break;
+        case 0x15: // 1920x1080
+            k = 0, outWidth = 1920, units = 548, dataStart = 38, lineUnits = 2560;
+            break;
         default:
             return;
+    }
+    if (rto->presetID == 0x14) {
+        // the 768x576 preset's window is 700 of the 768 pixels displays show of 576p, too narrow
+        // for a 4:3 picture filling the height (770): open it to that, clear of HSync
+        GBS::VDS_DIS_HB_SP::write(452);
+        GBS::VDS_DIS_HB_ST::write(2580);
     }
     // the preset's window (shifting can widen it) bounds the closed one
     int32_t windowStart = GBS::VDS_DIS_HB_SP::read(), windowEnd = GBS::VDS_DIS_HB_ST::read();
@@ -1605,18 +1637,20 @@ void setRgbhvUpscaleWidth(uint16_t picture, uint16_t hActive, int16_t offset)
         // picture): narrow the picture by sampling fewer pixels per line instead, which shrinks it
         // towards the end of HSync too. It can't be widened, see
         // rgbhvFillLines().
-        uint16_t width = picture * 4 / 3, full = (uint32_t)1600 * hActive / 1000;
+        // output pixels of a whole source line at the preset's ADC samples per line
+        uint16_t baseMd = rto->presetID == 0x15 ? 2553 : 2345, linePixels = rto->presetID == 0x15 ? 2335 : 1600;
+        uint16_t width = picture * 4 / 3, full = (uint32_t)linePixels * hActive / 1000;
         if (width > full) {
             width = full;
         }
         int32_t line = lineUnits / 2, scaled = line;
         if (width + 8 < full) {
-            uint16_t md = (uint32_t)2345 * width / full;
+            uint16_t md = (uint32_t)baseMd * width / full;
             GBS::PLLAD_MD::write(md);
             GBS::IF_HSYNC_RST::write(md / 2);
             GBS::IF_LINE_SP::write(md / 2 + 1 + 0x40);
             latchPLLAD();
-            scaled = line * md / 2345;
+            scaled = line * md / baseMd;
             SerialM.printf("width %u, ADC %u per line\n", width, md);
         }
         int16_t shift = 440 * (line - scaled) / 1000 + (int32_t)offset * scaled / 1000;
@@ -1668,7 +1702,8 @@ void setRgbhvUpscaleWidth(uint16_t picture, uint16_t hActive, int16_t offset)
             GBS::VDS_HB_ST::write((sp + need) % rst);
         }
     }
-    int32_t rightSlack = tall ? 10 : (rto->presetID == 0x04 ? 16 : 4) + rgbhvWideExtra(shown, hActive);
+    // 1280x720 at 50 Hz lost its last 3 pixels to the window
+    int32_t rightSlack = tall ? 10 : (rto->presetID == 0x04 ? 16 : (rto->presetID == 0x13 ? 10 : 4)) + rgbhvWideExtra(shown, hActive);
     closeRgbhvUpscaleWindow(left, shown, units, windowStart, windowEnd, rightSlack, false);
     SerialM.printf("width %u, hscale %u\n", width, (uint16_t)h1);
 }
@@ -1683,7 +1718,35 @@ uint16_t rgbhvFillLines(uint16_t window, uint16_t hActive)
         return window;
     }
     uint16_t cap = rto->presetID == 0x05 ? (uint32_t)1200 * hActive / 1000 : (rto->presetID == 0x04 ? 491 : 960);
+    if (rto->presetID == 0x15) {
+        cap = (uint32_t)1751 * hActive / 1000; // 3/4 of its 2335 pixels a line
+    } else if (rto->presetID == 0x14) {
+        cap = 576;
+    }
     return window < cap ? window : cap;
+}
+
+// The ADC PLL's post divider (PLLAD_KS) has to suit its output clock (5_16: KS 0 above 87 MHz,
+// 3 below 23 MHz). The 31 kHz presets set 1 (43.5-87 MHz); IBM MDA's 18.4 kHz lines at 2269 samples
+// (41.8 MHz, 1280x1024 at 50 Hz) or fewer (1920x1080 narrows the picture with them) lost lock on
+// alternate lines: the picture came out doubled. CKOS moves with KS, keeping the oversampling.
+void setRgbhvAdcPostDivider(uint16_t lines, float rate)
+{
+    if (!(rate > 40.0f && rate < 120.0f)) {
+        return;
+    }
+    float clock = (float)GBS::PLLAD_MD::read() * lines * rate;
+    uint8_t ks = clock >= 87.0e6f ? 0 : (clock >= 43.5e6f ? 1 : (clock >= 23.0e6f ? 2 : 3));
+    uint8_t oldKs = GBS::PLLAD_KS::read();
+    if (ks == oldKs) {
+        return;
+    }
+    int8_t ckos = (int8_t)GBS::PLLAD_CKOS::read() + (int8_t)ks - (int8_t)oldKs;
+    GBS::PLLAD_KS::write(ks);
+    GBS::PLLAD_CKOS::write(ckos < 0 ? 0 : (ckos > 3 ? 3 : ckos));
+    latchPLLAD();
+    delay(30); // let it lock: the sync processor's measurements count its clock
+    SerialM.printf("ADC clock %.1f MHz: post divider %u\n", clock / 1.0e6f, ks);
 }
 
 bool setRgbhvUpscaleGeometry()
@@ -1703,6 +1766,7 @@ bool setRgbhvUpscaleGeometry()
     for (uint8_t i = 0; i < 3 && !(rate > 40.0f && rate < 120.0f); i++) {
         rate = getSourceFieldRate(0);
     }
+    setRgbhvAdcPostDivider(lines, rate);
     int8_t known = findRgbhvSourceTiming(lines, rate, GBS::STATUS_SYNC_PROC_VSPOL::read());
     // unknown timings: VESA-like proportions (about 92% of the lines active, starting 6.5% of the
     // frame after VSync), which also fits the 24 kHz (~400 line) class
@@ -1715,8 +1779,7 @@ bool setRgbhvUpscaleGeometry()
     }
     uint16_t active = t.activeLines;
 
-    int16_t stop = (rto->presetID == 0x05 || rto->presetID == 0x02) ? 25 : (rto->presetID == 0x04 ? 22 : 23);
-    stop -= 35 - (int16_t)t.vsToActive;
+    int16_t stop = (int16_t)area->stop - (35 - (int16_t)t.vsToActive);
     if (stop < 2) {
         // short vertical blanking (EGA: 10 lines from VSync to the picture): start in the
         // previous frame's count, else the first lines are lost
@@ -1755,9 +1818,12 @@ bool setRgbhvUpscaleGeometry()
     }
     // move the picture (memory read start) so it is centred in the visible area
     uint16_t pictureStart = area->visibleStart + (picture < window ? (window - picture) / 2 : 0);
-    int16_t shift = (int16_t)pictureStart - (int16_t)(windowStart + area->pictureOffset);
+    int16_t shift = (int16_t)pictureStart - ((int16_t)windowStart + area->pictureOffset);
     if (factor == 0 && verticalScaleIsInteger()) {
         shift += 2; // positions are measured with the line filter on, which delays the picture (see updateLineFilter())
+    }
+    if (factor == 0 && !verticalScaleIsInteger()) {
+        shift -= area->fillLift;
     }
     // wrapping at the frame's end (a move past the read start used to be skipped, leaving the
     // picture where the preset put it)
@@ -1766,6 +1832,10 @@ bool setRgbhvUpscaleGeometry()
         // blank the rest; a few lines of slack keep sources that sit slightly off-centre whole
         GBS::VDS_DIS_VB_SP::write(pictureStart - 1 - 4);
         GBS::VDS_DIS_VB_ST::write(pictureStart + picture + 4);
+    } else if (GBS::VDS_DIS_VB_ST::read() < area->visibleStart + window) {
+        // the 768x576 preset's window ends 36 lines early (it shows 540 of 576)
+        uint16_t end = area->visibleStart + window, last = GBS::VDS_VSYNC_RST::read() - 1;
+        GBS::VDS_DIS_VB_ST::write(end < last ? end : last);
     }
     SerialM.printf("source %u lines %.1f Hz: %u active, scale %s\n", lines, rate, active,
                    factor == 2 ? "2x" : (factor == 1 ? "1x" : "fill"));
@@ -1778,8 +1848,27 @@ bool setRgbhvUpscaleGeometry()
         hs = ht - hs; // the other polarity
     }
     int16_t hsWidth = (ht > 0 && hs < ht) ? (int32_t)hs * 1000 / ht : 120;
+    // the input formatter's capture (IF_HB_SP2, 0x68 from the set-up) starts about 3% of the line
+    // after HSync: IBM MDA's back porch is 1% (a 9-dot porch after a 135-dot HSync), and its first
+    // 19 pixels were lost. Start capturing earlier for such sources; the picture then comes out
+    // later in the line, as if its back porch were longer
+    int16_t backPorch = (int16_t)t.hCentre - hsWidth - (int16_t)t.hActive / 2, early = 0;
+    if (backPorch < 30) {
+        early = 30;
+    }
     setRgbhvUpscaleHPosition(0);
-    setRgbhvUpscaleWidth(picture, t.hActive, 460 - ((int16_t)t.hCentre - hsWidth));
+    setRgbhvUpscaleWidth(picture, t.hActive, 460 - ((int16_t)t.hCentre + early - hsWidth));
+    if (early > 0) {
+        // in input formatter samples (half the ADC's), with the final ADC samples per line. The
+        // line input blank (IF_HBIN_ST/SP, 0x20-0x28) moves with it, else it takes the first pixels
+        uint16_t n = (uint32_t)early * GBS::IF_HSYNC_RST::read() / 1000;
+        uint16_t st = GBS::IF_HBIN_ST::read(), sp = GBS::IF_HBIN_SP::read();
+        uint16_t newSt = st > n + 4 ? st - n : 4;
+        GBS::IF_HB_SP2::write(GBS::IF_HB_SP2::read() - n);
+        GBS::IF_HBIN_ST::write(newSt);
+        GBS::IF_HBIN_SP::write(newSt + (sp - st));
+    }
+    setRgbhvAdcPostDivider(lines, rate);
     return true;
 }
 
@@ -4102,7 +4191,7 @@ const IntegerHeightPreset *integerHeightPresetFor()
     }
     bool rgbhv = rto->videoStandardInput == 14 || rgbhvUpscaleLoading;
     uint8_t mode = rgbhv ? rgbhvUpscaleBase : rto->videoStandardInput;
-    if (rgbhv && mode == 3) {
+    if (rgbhv && (mode == 3 || mode == 4)) {
         return nullptr; // setRgbhvUpscaleGeometry() handles these
     }
     for (const IntegerHeightPreset &e : integerHeightPresets) {
@@ -4767,7 +4856,8 @@ void doPostPresetLoadSteps()
                 //  SerialM.println(F("full height"));
                 //}
             } else if (rto->videoStandardInput == 2 || rto->videoStandardInput == 4) {
-                if (rto->presetID == 0x15) { // out 1080p 50
+                // not for scaling RGB/HV: setRgbhvUpscaleGeometry() places it from the preset's window
+                if (rto->presetID == 0x15 && !rgbhvUpscaleLoading) { // out 1080p 50
                     GBS::VDS_VSCALE::write(455);
                     GBS::VDS_DIS_VB_ST::write(GBS::VDS_VSYNC_RST::read()); // full = 1125 of 1125
                     GBS::VDS_DIS_VB_SP::write(42);
@@ -6331,9 +6421,10 @@ void updateClampPosition()
     uint16_t oldClampST = GBS::SP_CS_CLP_ST::read();
     uint16_t oldClampSP = GBS::SP_CS_CLP_SP::read();
     float multiSt = rto->syncTypeCsync == 1 ? 0.032f : 0.010f;
-    // separate sync: the window counts from the end of HSync, so it must end within the shortest
-    // back porch (IBM EGA: 3.2% of the line; ending at 5.8% clamped its first 19 pixels to black and
-    // the white there faded the picture's top)
+    // separate sync: the window counts from the end of HSync; placed after it, it has to end within
+    // the shortest back porch (IBM EGA: 3.2% of the line; ending at 5.8% clamped its first 19 pixels
+    // to black and the white there faded the picture's top). It goes into the HSync pulse below,
+    // this stays for when the pulse can't be measured
     float multiSp = rto->syncTypeCsync == 1 ? 0.174f : 0.025f;
     uint16_t start = 1 + (accInHlength * multiSt); // HPERIOD_IF: *0.04 seems good
     uint16_t stop = 2 + (accInHlength * multiSp);  // HPERIOD_IF: *0.178 starts to creep into some EDTV modes
@@ -6354,6 +6445,18 @@ void updateClampPosition()
             GBS::HD_BLK_GY_DATA::write(0x05);
             GBS::HD_BLK_BU_DATA::write(0x00);
             GBS::HD_BLK_RV_DATA::write(0x00);
+        }
+    } else if (!rto->syncTypeCsync) {
+        // separate sync: the video is black during HSync, which is longer than any back porch
+        // (IBM MDA's is 1% of the line, its HSync 15%): clamp in the middle half of the next
+        // pulse, which ends the count
+        uint16_t hs = GBS::STATUS_SYNC_PROC_HLOW_LEN::read();
+        if (hs > accInHlength / 2) {
+            hs = accInHlength - hs; // the other polarity
+        }
+        if (hs > accInHlength / 40 && hs < accInHlength / 4) {
+            start = accInHlength - hs * 3 / 4;
+            stop = accInHlength - hs / 4;
         }
     }
 
