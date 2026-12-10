@@ -1907,14 +1907,29 @@ bool setRgbhvUpscaleGeometry()
     if (backPorch < 30) {
         early = 30;
     }
+    // The capture holds about 953 input formatter samples a line, from 0.089 to 0.902 of the line
+    // after HSync. A source with a narrow HSync and a long back porch ends its picture later than
+    // that (24.8 kHz 512x384, HSync 5%: its last 15 pixels were lost, leftover memory showed in
+    // their place; VESA 640x480@72 lost its right border). Start capturing later for such sources,
+    // but not after the first pixel.
+    int16_t pictureEnd = backPorch + (int16_t)t.hActive;
+    if (early == 0 && pictureEnd > 890) {
+        int16_t late = pictureEnd - 890;
+        if (late > backPorch - 93) {
+            late = backPorch - 93;
+        }
+        if (late > 0) {
+            early = -late;
+        }
+    }
     setRgbhvUpscaleHPosition(0);
     setRgbhvUpscaleWidth(picture, t.hActive, 460 - ((int16_t)t.hCentre + early - hsWidth));
-    if (early > 0) {
+    if (early != 0) {
         // in input formatter samples (half the ADC's), with the final ADC samples per line. The
         // line input blank (IF_HBIN_ST/SP, 0x20-0x28) moves with it, else it takes the first pixels
-        uint16_t n = (uint32_t)early * GBS::IF_HSYNC_RST::read() / 1000;
-        uint16_t st = GBS::IF_HBIN_ST::read(), sp = GBS::IF_HBIN_SP::read();
-        uint16_t newSt = st > n + 4 ? st - n : 4;
+        int16_t n = (int32_t)early * GBS::IF_HSYNC_RST::read() / 1000;
+        int16_t st = GBS::IF_HBIN_ST::read(), sp = GBS::IF_HBIN_SP::read();
+        int16_t newSt = st > n + 4 ? st - n : 4;
         GBS::IF_HB_SP2::write(GBS::IF_HB_SP2::read() - n);
         GBS::IF_HBIN_ST::write(newSt);
         GBS::IF_HBIN_SP::write(newSt + (sp - st));
