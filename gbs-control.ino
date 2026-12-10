@@ -1433,7 +1433,7 @@ static const RgbhvSourceTiming rgbhvSourceTimings[] = {
     {509, 85, -1, 480, 28, 548, 769}, // VESA 640x480@85
     {449, 70, 1, 400, 34, 580, 800},  // VGA 720x400@70, 640x400@70 (standard: 37)
     {449, 70, 0, 350, 61, 580, 800},  // VGA 640x350@70 (standard: 62)
-    {446, 85, -1, 400, 45, 577, 769}, // VESA 720x400@85
+    {446, 85, 1, 400, 45, 577, 769},  // VESA 720x400@85 (+V: 640x350@85 has 445 lines and -V)
     {445, 85, 1, 400, 44, 577, 769},  // VESA 640x400@85
     {445, 85, 0, 350, 63, 577, 769},  // VESA 640x350@85
     {501, 71, -1, 400, 67, 598, 714}, // Atari ST high resolution (mono) 640x400@71
@@ -1609,7 +1609,11 @@ bool setRgbhvUpscaleGeometry()
         return false;
     }
     uint16_t lines = GBS::STATUS_SYNC_PROC_VTOTAL::read() + 1;
-    float rate = getSourceFieldRate(0);
+    // right after a preset load the measurement sometimes fails (0 or half the rate): retry
+    float rate = 0.0f;
+    for (uint8_t i = 0; i < 3 && !(rate > 40.0f && rate < 120.0f); i++) {
+        rate = getSourceFieldRate(0);
+    }
     int8_t known = findRgbhvSourceTiming(lines, rate, GBS::STATUS_SYNC_PROC_VSPOL::read());
     // unknown timings: VESA-like proportions (about 92% of the lines active, starting 6.5% of the
     // frame after VSync), which also fits the 24 kHz (~400 line) class
@@ -7715,6 +7719,7 @@ void runSyncWatcher()
 
         if (uopt->preferScalingRgbhv && rto->continousStableCounter >= 2) {
             static uint16_t activePresetLineCount = 0;
+            static bool activePresetVsyncPositive = false;
             // is the source in range for scaling RGBHV and is it currently in mode 15?
             uint16 sourceLines = GBS::STATUS_SYNC_PROC_VTOTAL::read(); // if sourceLines = 0, might be in some reset state
             if ((sourceLines <= 535 && sourceLines != 0) && rto->videoStandardInput == 15) {
@@ -7765,6 +7770,7 @@ void runSyncWatcher()
                     }
 
                     activePresetLineCount = sourceLines;
+                    activePresetVsyncPositive = GBS::STATUS_SYNC_PROC_VSPOL::read();
                     applyRgbhvUpscalePreset(rto->videoStandardInput);
                 }
             }
@@ -7772,14 +7778,24 @@ void runSyncWatcher()
             else if ((sourceLines <= 535 && sourceLines != 0) && rto->videoStandardInput == 14) {
                 // todo: custom presets?
                 // Re-select the base preset when the source moves to another line-count class
-                // (15 kHz 240p-like, 15 kHz 288p-like, progressive).
-                if (rgbhvUpscaleLineClass(sourceLines) != rgbhvUpscaleLineClass(activePresetLineCount)) {
+                // (15 kHz 240p-like, 15 kHz 288p-like, progressive), and set it up again when a
+                // progressive source changes its timing without losing sync (a PC going from
+                // 640x480 to 720x400 text; 640x350 and 720x400 have the same lines, VGA tells
+                // them apart by VSync polarity): the scale and position were for the old one.
+                bool vsyncPositive = GBS::STATUS_SYNC_PROC_VSPOL::read();
+                bool progressive = rgbhvUpscaleLineClass(sourceLines) == 3 &&
+                                   rgbhvUpscaleLineClass(activePresetLineCount) == 3;
+                bool timingChanged = progressive &&
+                                     (abs((int)sourceLines - (int)activePresetLineCount) > 3 ||
+                                      vsyncPositive != activePresetVsyncPositive);
+                if (rgbhvUpscaleLineClass(sourceLines) != rgbhvUpscaleLineClass(activePresetLineCount) || timingChanged) {
                     // check thoroughly first
                     uint16_t firstDetectedSourceLines = sourceLines;
                     boolean moveOn = 1;
                     for (int i = 0; i < 30; i++) {
                         sourceLines = GBS::STATUS_SYNC_PROC_VTOTAL::read();
-                        if ((sourceLines < firstDetectedSourceLines - 3) || (sourceLines > firstDetectedSourceLines + 3)) {
+                        if ((sourceLines < firstDetectedSourceLines - 3) || (sourceLines > firstDetectedSourceLines + 3) ||
+                            (bool)GBS::STATUS_SYNC_PROC_VSPOL::read() != vsyncPositive) {
                             moveOn = 0;
                             break;
                         }
@@ -7794,7 +7810,11 @@ void runSyncWatcher()
                         } else {
                             SerialM.println(F(" RGB/HV upscale mode base 31kHz"));
                         }
+                        if (timingChanged) {
+                            SerialM.printf("source timing changed: %u lines\n", sourceLines);
+                        }
                         activePresetLineCount = sourceLines;
+                        activePresetVsyncPositive = vsyncPositive;
                         applyRgbhvUpscalePreset(baseMode);
                     }
                 }
