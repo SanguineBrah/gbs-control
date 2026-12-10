@@ -173,6 +173,10 @@ PersWiFiManager persWM(server, dnsServer);
 // but only "D7" and "D6" have been tested so far
 #define digitalRead(x) ((GPIO_REG_READ(GPIO_IN_ADDRESS) >> x) & 1)
 
+// the known source whose placement this preset load uses (chosen with the sampling)
+enum PlacementSource : uint8_t { PlacementNone, PlacementBbcMicro, PlacementRgb15k };
+static PlacementSource placementSource = PlacementNone;
+
 // Horizontal size and position for a known 15 kHz source (BBC Micro, Amiga), per output preset;
 // declared here for the function prototypes the Arduino build generates
 struct HorizontalPlacement {
@@ -3342,6 +3346,11 @@ boolean applyBestHTotal(uint16_t bestHTotal)
     if (rto->outModeHdBypass) {
         return true; // false? doesn't matter atm
     }
+    if (placementSource == PlacementRgb15k && rto->extClockGenDetected) {
+        // the placement is measured at the preset's line length, and the clock generator matches
+        // the frame rate; a changed HTotal would narrow and move the picture (as RGB/HV never does)
+        return true;
+    }
 
     uint16_t orig_htotal = GBS::VDS_HSYNC_RST::read();
     int diffHTotal = bestHTotal - orig_htotal;
@@ -3888,9 +3897,6 @@ static const BbcMicroPlacement bbcMicroPlacements[] = {
     {0x15, 45, 42, 1080, 4, 0, 2048, 1023, 40, 1010, 48, 1250, 327, 995},
 };
 
-// the known source whose placement this preset load uses (chosen with the sampling)
-enum PlacementSource : uint8_t { PlacementNone, PlacementBbcMicro, PlacementRgb15k };
-static PlacementSource placementSource = PlacementNone;
 // the horizontal placement whose sampling this preset load uses, else nullptr
 static const HorizontalPlacement *placementSampling = nullptr;
 static uint16_t placementPresetLineLength = 0; // IF_HSYNC_RST of the preset, to rescale its IF timings
@@ -4111,8 +4117,8 @@ const Rgb15kPlacement *rgb15kPlacementFor(uint8_t presetID)
 {
     bool rgbhv = rto->videoStandardInput == 14 || rgbhvUpscaleLoading;
     uint8_t mode = rgbhv ? rgbhvUpscaleBase : rto->videoStandardInput;
-    // measured with RGB/HV (an Amiga's 15 kHz VGA adapter); composite sync not yet
-    if (!rgbhv || (mode != 1 && mode != 2)) {
+    // RGB with separate sync (an Amiga's 15 kHz VGA adapter) or composite sync (SCART), not YPbPr
+    if ((!rgbhv && rto->inputIsYpBpR) || (mode != 1 && mode != 2)) {
         return nullptr;
     }
     if (mode == 2) {
@@ -4180,9 +4186,20 @@ void applyRgb15kPlacement()
         GBS::IF_VB_SP::write(p.ifBlankStop);
         GBS::IF_VB_ST::write(p.ifBlankStop - 2);
     }
+    bool rgbhv = rto->videoStandardInput == 14 || rgbhvUpscaleLoading;
+    bool pal = (rgbhv ? rgbhvUpscaleBase : rto->videoStandardInput) == 2;
+    if (!rgbhv) {
+        // the sync processor finds VSync in composite sync later than an Amiga's own VSync pin
+        // (7 lines NTSC, 6 PAL): the input formatter starts the frame that much earlier (in
+        // line-doubled lines, wrapping at the frame's end) so the picture is where RGB/HV puts it
+        uint16_t frame = pal ? 625 : 525;
+        uint16_t early = pal ? 12 : 14;
+        GBS::IF_VB_SP::write((GBS::IF_VB_SP::read() + frame - early) % frame);
+        GBS::IF_VB_ST::write((GBS::IF_VB_ST::read() + frame - early) % frame);
+    }
     moveVdsReadStart(p.down);
     if (p.visibleLines) {
-        uint16_t sourceLines = rgbhvUpscaleBase == 2 ? 288 : 240;
+        uint16_t sourceLines = pal ? 288 : 240;
         uint16_t picture = sourceLines * p.scale;
         if (picture >= p.visibleLines) {
             // taller than the screen (cropped by ifBlankStop and down): every line shows
