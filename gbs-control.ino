@@ -3662,6 +3662,12 @@ void fastGetBestHtotal()
 
 boolean runAutoBestHTotal()
 {
+    if (clockGenForced60) {
+        // the clock generator holds the output at 60 Hz for a source at another rate: an htotal
+        // fitted to the source's frame time would undo that (a 70 Hz VGA source came out at 72 Hz
+        // on 1280x720, 1.4x wide on displays expecting 60 Hz)
+        return false;
+    }
     if (!FrameSync::ready() && rto->autoBestHtotalEnabled == true && rto->videoStandardInput > 0 && rto->videoStandardInput < 15) {
 
         //Serial.println("running");
