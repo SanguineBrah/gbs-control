@@ -4063,12 +4063,12 @@ void applyBbcMicroPlacement()
 // Horizontally the line is sampled and read so that the 52 us an Amiga can fill keeps a TV's 4:3
 // shape at that scale, where the presets allow it: 768x576 and 720x480 keep their 2x
 // (beyond 2x the scaler doubles some lines, and with the presets' memory clock it garbles). The
-// memory read centres it on every output, midway between where hires and superhires screens sit
-// (an A1200's superhires display window starts a little earlier in the line).
+// memory read centres, on every output, the 52 us from 10.4 to 62.4 us after HSync (NTSC; PAL
+// 10.5 to 62.5 us) that consoles and computers fill, so all of them fit without adjustment.
 // 1920x1080 is for a display set to 4:3 (it squeezes the 16:9 width): the line is widened by
-// VDS_HSCALE to the TV's shape once squeezed, and PAL and NTSC are the same size, as on a TV:
-// PAL at 4x and NTSC at 5x, so the title-safe area is whole and the overscan fills the rest of
-// the screen (its top and bottom are cut).
+// VDS_HSCALE to the TV's shape once squeezed. Both standards are 4x: NTSC's 240 lines are whole,
+// PAL shows 270 of its 288 (the overscan's top and bottom are cut) and its 52 us are a little
+// narrower than a TV's shape, so that they fit the screen's width.
 struct Rgb15kPlacement {
     uint8_t presetID;
     int16_t down;          // output lines (VDS_VB), after the scale change
@@ -4081,36 +4081,37 @@ struct Rgb15kPlacement {
     bool fastMemory;       // SDRAM at 162 MHz: at 1080p the scaler and the deinterlacer together need it
 };
 static const Rgb15kPlacement pal15kPlacements[] = {
-    // 1280x1024: the preset's input formatter starts the frame after the top of the overscan
-    {0x12, 105, 42, 1024, 3, 683, 40, {1926, 0, 0, 0, 315, 2025, 370, 1870}},
+    // 1280x1024: the preset's input formatter starts the frame after the top of the overscan.
+    // VDS_HSCALE narrows the line to the TV's shape: the input formatter's scale-down would put
+    // the end of every line one line lower (the line doubler takes its last samples into the next)
+    {0x12, 105, 42, 1024, 3, 683, 40, {0, 689, 119, 0, 349, 2000, 370, 1884}},
     // 1280x720: the capture runs on to the display window's end (memory beyond the captured line
     // keeps an earlier picture)
-    {0x13, 3, 26, 720, 2, 0, 0, {2048, 1023, 0, 1006, 495, 1499, 624, 1465}},
-    {0x14, 47, 49, 576, 2, 0, 0, {0, 0, 0, 0, 378, 2378, 0, 0}},
+    {0x13, 3, 26, 720, 2, 0, 0, {2048, 1023, 0, 1006, 501, 1505, 622, 1473}},
+    {0x14, 47, 49, 576, 2, 0, 0, {0, 0, 0, 0, 394, 2394, 0, 0}},
     // 1920x1080: a line shorter than the preset's makes the deinterlacer lose the field order, so
     // the ADC keeps its rate; the input formatter scales down (at the preset's width VDS_HSCALE
     // garbles the picture) and VDS_HSCALE widens. The line start (ifStart) is late enough that the
-    // line doubler's 1024 samples end before the right edge of the screen (an earlier one wraps
-    // other data onto it), and the read window centres the picture. The input formatter
+    // line doubler's 1024 samples end beyond the right edge of the picture (an earlier one wraps
+    // other data onto the screen), and the read window centres the picture. The input formatter
     // starts the frame later rather than the memory read (a later VDS_VB blanks the bottom lines)
-    {0x15, 0, 0, 0, 4, 0, 50, {2400, 879, 324, 1190, 19, 1099, 120, 1262}, true},
+    {0x15, 0, 0, 0, 4, 0, 39, {2400, 961, 232, 1190, 32, 1112, 120, 1262}, true},
 };
 // NTSC: 240 lines (an Amiga's overscan reaches from line 21 to 261), at the presets' scale. It fills
 // 1280x960, 1280x720 and 720x480 exactly (visibleLines 0: the preset's display window); 1920x1080
-// is 5x (1200 lines, the picture is taller than the screen).
+// is 4x (960 lines, with bars above and below).
 static const Rgb15kPlacement ntsc15kPlacements[] = {
-    {0x01, -23, 0, 0, 4, 0, 0, {0, 0, 0, 0, 458, 2490, 0, 0}}, // 1280x960
+    {0x01, -23, 0, 0, 4, 0, 0, {0, 0, 0, 0, 474, 2506, 0, 0}}, // 1280x960
     // 1280x720 and 720x480: the display window starts after the first few pixels of the line,
     // where an NTSC Amiga's alternate long and short lines make every other line dark
-    {0x03, -12, 26, 720, 3, 0, 12, {0, 709, 0, 0, 533, 1954, 668, 2060}}, // 1280x720
-    {0x04, -14, 0, 0, 2, 0, 0, {0, 0, 0, 0, 379, 2387, 524, 2490}}, // 720x480
-    // 1920x1080: 5x makes it PAL's size. VDS_HSCALE garbles below ~730 and the line doubler holds
-    // 1024 samples: at this ADC rate (2700) the widening stays above that and the samples just
-    // span the screen. The line start puts both ends of the line doubler off the screen (a later
-    // one leaves other lines' data at the left edge, an earlier one wraps it onto the right), the
-    // read window centres the picture and is long enough to reach the right edge of the screen;
-    // the display window is open across the whole screen
-    {0x05, -55, 42, 1080, 5, 410, 57, {2700, 735, 364, 1341, 86, 1532, 165, 1600}, true},
+    {0x03, -12, 26, 720, 3, 0, 12, {0, 709, 0, 0, 548, 2010, 683, 2087}}, // 1280x720
+    {0x04, -14, 0, 0, 2, 0, 0, {0, 0, 0, 0, 391, 2399, 536, 2502}}, // 720x480
+    // 1920x1080: 4x, as PAL. The input formatter scales the line down (2300 of the preset's 2558
+    // samples) so that the line doubler's 1024 samples hold it, and VDS_HSCALE widens it to the
+    // TV's shape (it garbles below ~730). The line start puts both ends of the line doubler off
+    // the picture (a later one leaves other lines' data at the left edge, an earlier one wraps
+    // it onto the right) and the read window centres the picture
+    {0x05, -24, 42, 1080, 4, 0, 0, {2300, 783, 120, 1142, 86, 1532, 165, 1509}, true},
 };
 
 const Rgb15kPlacement *rgb15kPlacementFor(uint8_t presetID)
