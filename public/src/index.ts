@@ -399,9 +399,14 @@ const createIntervalChecks = () => {
 
 /* API services */
 
+// requests that change stored data or enable OTA carry this header: the server refuses them
+// without it (another site's page can't add it)
+const gbsHeaders = { "X-GBS-Control": "1" };
+
 const loadDoc = (link: string) => {
   return fetch(
-    `http://${GBSControl.serverIP}/sc?${link}&nocache=${new Date().getTime()}`
+    `http://${GBSControl.serverIP}/sc?${link}&nocache=${new Date().getTime()}`,
+    { headers: gbsHeaders }
   );
 };
 
@@ -436,9 +441,8 @@ const savePreset = () => {
       if (currentName && currentName.trim() !== "Empty") {
         currentSlot.setAttribute("gbs-name", currentName);
         fetch(
-          `/slot/save?index=${currentIndex}&name=${currentName.substring(
-            0,
-            24
+          `/slot/save?index=${currentIndex}&name=${encodeURIComponent(
+            currentName.substring(0, 24)
           )}&${+new Date()}`
         ).then(() => {
           loadUser("4").then(() => {
@@ -454,6 +458,27 @@ const savePreset = () => {
       }
     })
     .catch(() => {});
+};
+
+const removePreset = () => {
+  fetch(`/slot/remove?0&nocache=${new Date().getTime()}`, {
+    headers: gbsHeaders,
+  }).then(() => {
+    setTimeout(() => {
+      clearTimeout(GBSControl.wsTimeout);
+      fetch(`/slot/remove?1&nocache=${new Date().getTime()}`, {
+        headers: gbsHeaders,
+      }).then(() => {
+        setTimeout(() => {
+          fetchSlotNames().then((success: boolean) => {
+            if (success) {
+              updateSlotNames();
+            }
+          });
+        }, 500);
+      });
+    }, 200);
+  });
 };
 
 const loadPreset = () => {
@@ -847,13 +872,21 @@ const doRestore = (file: ArrayBuffer) => {
     .map((c) => String.fromCharCode(c))
     .join("");
 
-  const headerObject = JSON.parse(headerString);
+  let headerObject: { [name: string]: number };
+  try {
+    headerObject = JSON.parse(headerString);
+  } catch (error) {
+    gbsAlert("Invalid Backup File").catch(() => {});
+    return;
+  }
   const files = Object.keys(headerObject);
   let pos = headerSize + 4;
   let total = files.length;
   let done = 0;
+  const failed: string[] = [];
   const funcs = files.map((fileName) => () => {
     const fileContents = fileBuffer.slice(pos, pos + headerObject[fileName]);
+    pos += headerObject[fileName];
     const formData = new FormData();
     formData.append(
       "file",
@@ -863,29 +896,52 @@ const doRestore = (file: ArrayBuffer) => {
 
     return fetch("/spiffs/upload", {
       method: "POST",
+      headers: gbsHeaders,
       body: formData,
-    }).then((response) => {
-      GBSControl.ui.progressRestore.setAttribute(
-        "gbs-progress",
-        `${done}/${total}`
-      );
-      done++;
-      pos += headerObject[fileName];
-      return response;
-    });
+    })
+      .then(
+        (response) => {
+          if (!response.ok) {
+            failed.push(fileName);
+          }
+        },
+        () => {
+          failed.push(fileName);
+        }
+      )
+      .then(() => {
+        done++;
+        GBSControl.ui.progressRestore.setAttribute(
+          "gbs-progress",
+          `${done}/${total}`
+        );
+        return [];
+      });
   });
 
   serial(funcs).then(() => {
     GBSControl.ui.progressRestore.setAttribute("gbs-progress", ``);
-    loadUser("a").then(() => {
+    const restart = () => {
+      loadUser("a").then(() => {
+        gbsAlert(
+          "Restarting GBSControl.\nPlease wait until wifi reconnects then click OK"
+        )
+          .then(() => {
+            window.location.reload();
+          })
+          .catch(() => {});
+      });
+    };
+    if (failed.length) {
+      // the board's storage is likely full, or a name too long for it
       gbsAlert(
-        "Restarting GBSControl.\nPlease wait until wifi reconnects then click OK"
-      )
-        .then(() => {
-          window.location.reload();
-        })
-        .catch(() => {});
-    });
+        `Not restored:\n${failed
+          .map((path) => JSON.stringify(path))
+          .join("\n")}`
+      ).then(restart, restart);
+    } else {
+      restart();
+    }
   });
 };
 

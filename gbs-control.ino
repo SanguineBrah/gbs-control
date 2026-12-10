@@ -238,6 +238,60 @@ struct adcOptions *adco = &adcopts;
 
 String slotIndexMap = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~()!*:,";
 
+#if ENABLE_WIFI
+// Requests that change stored data or enable OTA must come from the web UI: it sends this header,
+// which another site's page can't add to a request (the browser would ask first, and the server
+// doesn't allow it), nor can a link or an image.
+bool fromWebUi(AsyncWebServerRequest *request)
+{
+    return request->hasHeader("X-GBS-Control");
+}
+#endif
+
+static const char *const presetFilePrefixes[] = {
+    "/preset_ntsc.", "/preset_pal.", "/preset_ntsc_480p.", "/preset_pal_576p.", "/preset_ntsc_720p.",
+    "/preset_ntsc_1080p.", "/preset_medium_res.", "/preset_vga_upscale.", "/preset_unknown."};
+
+void emptySlotMeta(SlotMeta &meta, uint8_t index)
+{
+    memset(&meta, 0, sizeof(meta));
+    strncpy(meta.name, EMPTY_SLOT_NAME, sizeof(meta.name));
+    meta.slot = index;
+    meta.wantStepResponse = true;
+    meta.wantPeaking = true;
+}
+
+// reads slots.bin; if it is missing or the wrong size, starts empty slots and tries to write
+// them. Returns false only if the file could neither be read nor written.
+bool writeSlots(const SlotMetaArray &slots);
+bool readSlots(SlotMetaArray &slots)
+{
+    File f = SPIFFS.open(SLOTS_FILE, "r");
+    if (f) {
+        bool whole = f.size() == sizeof(slots) && f.read((uint8_t *)&slots, sizeof(slots)) == sizeof(slots);
+        f.close();
+        if (whole) {
+            return true;
+        }
+    }
+    for (uint8_t i = 0; i < SLOTS_TOTAL; i++) {
+        emptySlotMeta(slots.slot[i], i);
+    }
+    return writeSlots(slots);
+}
+
+bool writeSlots(const SlotMetaArray &slots)
+{
+    File f = SPIFFS.open(SLOTS_FILE, "w");
+    if (!f) {
+        return false;
+    }
+    bool whole = f.write((const uint8_t *)&slots, sizeof(slots)) == sizeof(slots);
+    f.close();
+    return whole;
+}
+
+
 char serialCommand;               // Serial / Web Server commands
 char userCommand;               // Serial / Web Server commands
 static uint8_t lastSegment = 0xFF; // GBS segment for direct access
@@ -10636,6 +10690,8 @@ void startWebserver()
             AsyncWebServerResponse *response = request->beginResponse_P(200, "text/html", webui_html, webui_html_len);
             response->addHeader("Content-Encoding", "gzip");
             request->send(response);
+        } else {
+            request->send(503); // answer, so the request doesn't hold memory until the client gives up
         }
     });
 
@@ -10653,8 +10709,15 @@ void startWebserver()
                 if (serialCommand == ' ') {
                     serialCommand = '+';
                 }
+                if (serialCommand == 'c' && !fromWebUi(request)) {
+                    serialCommand = '@'; // enabling OTA (no password) only from the web UI
+                    request->send(403);
+                    return;
+                }
             }
             request->send(200); // reply
+        } else {
+            request->send(503);
         }
     });
 
@@ -10669,6 +10732,8 @@ void startWebserver()
                 userCommand = p->name().charAt(0);
             }
             request->send(200); // reply
+        } else {
+            request->send(503);
         }
     });
 
@@ -10693,29 +10758,30 @@ void startWebserver()
 
     server.on("/bin/slots.bin", HTTP_GET, [](AsyncWebServerRequest *request) {
         if (ESP.getFreeHeap() > 10000) {
-            SlotMetaArray slotsObject;
-            File slotsBinaryFileRead = SPIFFS.open(SLOTS_FILE, "r");
-
-            if (!slotsBinaryFileRead) {
-                File slotsBinaryFileWrite = SPIFFS.open(SLOTS_FILE, "w");
-                for (int i = 0; i < SLOTS_TOTAL; i++) {
-                    slotsObject.slot[i].slot = i;
-                    slotsObject.slot[i].presetID = 0;
-                    slotsObject.slot[i].scanlines = 0;
-                    slotsObject.slot[i].scanlinesStrength = 0;
-                    slotsObject.slot[i].wantVdsLineFilter = false;
-                    slotsObject.slot[i].wantStepResponse = true;
-                    slotsObject.slot[i].wantPeaking = true;
-                    char emptySlotName[25] = "Empty                   ";
-                    strncpy(slotsObject.slot[i].name, emptySlotName, 25);
-                }
-                slotsBinaryFileWrite.write((byte *)&slotsObject, sizeof(slotsObject));
-                slotsBinaryFileWrite.close();
-            } else {
-                slotsBinaryFileRead.close();
+            File f = SPIFFS.open(SLOTS_FILE, "r");
+            bool whole = f && f.size() == sizeof(SlotMetaArray);
+            if (f) {
+                f.close();
             }
-
-            request->send(SPIFFS, "/slots.bin", "application/octet-stream");
+            if (whole) {
+                request->send(SPIFFS, SLOTS_FILE, "application/octet-stream");
+                return;
+            }
+            std::unique_ptr<SlotMetaArray> slots(new (std::nothrow) SlotMetaArray);
+            if (!slots) {
+                request->send(503);
+                return;
+            }
+            if (!readSlots(*slots)) {
+                // SPIFFS unreadable or full: serve empty slots anyway, so the web UI starts and
+                // its restore and reset buttons can be reached
+                SerialM.println(F("slots.bin unreadable, serving empty slots"));
+            }
+            AsyncResponseStream *response = request->beginResponseStream("application/octet-stream", sizeof(SlotMetaArray));
+            response->write((const uint8_t *)slots.get(), sizeof(SlotMetaArray));
+            request->send(response);
+        } else {
+            request->send(503);
         }
     });
 
@@ -10728,9 +10794,11 @@ void startWebserver()
             if (params > 0) {
                 AsyncWebParameter *slotParam = request->getParam(0);
                 String slotParamValue = slotParam->value();
-                char slotValue[2];
-                slotParamValue.toCharArray(slotValue, sizeof(slotValue));
-                uopt->presetSlot = (uint8_t)slotValue[0];
+                if (slotParamValue.length() != 1 || slotIndexMap.indexOf(slotParamValue[0]) < 0) {
+                    request->send(400, "application/json", "false");
+                    return;
+                }
+                uopt->presetSlot = (uint8_t)slotParamValue[0];
                 uopt->presetPreference = OutputCustomized;
                 saveUserPrefs();
                 result = true;
@@ -10746,31 +10814,11 @@ void startWebserver()
         if (ESP.getFreeHeap() > 10000) {
             int params = request->params();
 
-            if (params > 0) {
-                SlotMetaArray slotsObject;
-                File slotsBinaryFileRead = SPIFFS.open(SLOTS_FILE, "r");
-
-                if (slotsBinaryFileRead) {
-                    slotsBinaryFileRead.read((byte *)&slotsObject, sizeof(slotsObject));
-                    slotsBinaryFileRead.close();
-                } else {
-                    File slotsBinaryFileWrite = SPIFFS.open(SLOTS_FILE, "w");
-
-                    for (int i = 0; i < SLOTS_TOTAL; i++) {
-                        slotsObject.slot[i].slot = i;
-                        slotsObject.slot[i].presetID = 0;
-                        slotsObject.slot[i].scanlines = 0;
-                        slotsObject.slot[i].scanlinesStrength = 0;
-                        slotsObject.slot[i].wantVdsLineFilter = false;
-                        slotsObject.slot[i].wantStepResponse = true;
-                        slotsObject.slot[i].wantPeaking = true;
-                        char emptySlotName[25] = "Empty                   ";
-                        strncpy(slotsObject.slot[i].name, emptySlotName, 25);
-                    }
-
-                    slotsBinaryFileWrite.write((byte *)&slotsObject, sizeof(slotsObject));
-                    slotsBinaryFileWrite.close();
-                }
+            // 2.3 KB: on the heap, not the small system stack these handlers run on
+            std::unique_ptr<SlotMetaArray> slots(params > 1 ? new (std::nothrow) SlotMetaArray : nullptr);
+            if (slots) {
+                SlotMetaArray &slotsObject = *slots;
+                readSlots(slotsObject);
 
                 // index param
                 AsyncWebParameter *slotIndexParam = request->getParam(0);
@@ -10796,11 +10844,7 @@ void startWebserver()
                 slotsObject.slot[slotIndex].wantStepResponse = uopt->wantStepResponse;
                 slotsObject.slot[slotIndex].wantPeaking = uopt->wantPeaking;
 
-                File slotsBinaryOutputFile = SPIFFS.open(SLOTS_FILE, "w");
-                slotsBinaryOutputFile.write((byte *)&slotsObject, sizeof(slotsObject));
-                slotsBinaryOutputFile.close();
-
-                result = true;
+                result = writeSlots(slotsObject);
             }
         }
 
@@ -10808,75 +10852,43 @@ void startWebserver()
         request->send(200, "application/json", result ? "true" : "false");
     });
 
+    // removes the selected slot's presets; the slots after it move down one (they are kept in
+    // order without gaps). "?0" only acknowledges (the web UI asks twice)
     server.on("/slot/remove", HTTP_GET, [](AsyncWebServerRequest *request) {
         bool result = false;
-        int params = request->params();
-        AsyncWebParameter *p = request->getParam(0);
-        char param = p->name().charAt(0);
-        if (params > 0)
-        {
-            if (param == '0')
-            {
-                SerialM.println("Wait...");
-                result = true;
-            }
-            else
-            {
-                Ascii8 slot = uopt->presetSlot;
-                Ascii8 nextSlot;
-                auto currentSlot = slotIndexMap.indexOf(slot);
-
-                SlotMetaArray slotsObject;
-                File slotsBinaryFileRead = SPIFFS.open(SLOTS_FILE, "r");
-                slotsBinaryFileRead.read((byte *)&slotsObject, sizeof(slotsObject));
-                slotsBinaryFileRead.close();
-                String slotName = slotsObject.slot[currentSlot].name;
-
-                // remove preset files
-                SPIFFS.remove("/preset_ntsc." + String((char)slot));
-                SPIFFS.remove("/preset_pal." + String((char)slot));
-                SPIFFS.remove("/preset_ntsc_480p." + String((char)slot));
-                SPIFFS.remove("/preset_pal_576p." + String((char)slot));
-                SPIFFS.remove("/preset_ntsc_720p." + String((char)slot));
-                SPIFFS.remove("/preset_ntsc_1080p." + String((char)slot));
-                SPIFFS.remove("/preset_medium_res." + String((char)slot));
-                SPIFFS.remove("/preset_vga_upscale." + String((char)slot));
-                SPIFFS.remove("/preset_unknown." + String((char)slot));
-
-                uint8_t loopCount = 0;
-                uint8_t flag = 1;
-                while (flag != 0)
-                {
-                    slot = slotIndexMap[currentSlot + loopCount];
-                    nextSlot = slotIndexMap[currentSlot + loopCount + 1];
-                    flag = 0;
-                    flag += SPIFFS.rename("/preset_ntsc." + String((char)(nextSlot)), "/preset_ntsc." + String((char)slot));
-                    flag += SPIFFS.rename("/preset_pal." + String((char)(nextSlot)), "/preset_pal." + String((char)slot));
-                    flag += SPIFFS.rename("/preset_ntsc_480p." + String((char)(nextSlot)), "/preset_ntsc_480p." + String((char)slot));
-                    flag += SPIFFS.rename("/preset_pal_576p." + String((char)(nextSlot)), "/preset_pal_576p." + String((char)slot));
-                    flag += SPIFFS.rename("/preset_ntsc_720p." + String((char)(nextSlot)), "/preset_ntsc_720p." + String((char)slot));
-                    flag += SPIFFS.rename("/preset_ntsc_1080p." + String((char)(nextSlot)), "/preset_ntsc_1080p." + String((char)slot));
-                    flag += SPIFFS.rename("/preset_medium_res." + String((char)(nextSlot)), "/preset_medium_res." + String((char)slot));
-                    flag += SPIFFS.rename("/preset_vga_upscale." + String((char)(nextSlot)), "/preset_vga_upscale." + String((char)slot));
-                    flag += SPIFFS.rename("/preset_unknown." + String((char)(nextSlot)), "/preset_unknown." + String((char)slot));
-
-                    slotsObject.slot[currentSlot + loopCount].slot = slotsObject.slot[currentSlot + loopCount + 1].slot;
-                    slotsObject.slot[currentSlot + loopCount].presetID = slotsObject.slot[currentSlot + loopCount + 1].presetID;
-                    slotsObject.slot[currentSlot + loopCount].scanlines = slotsObject.slot[currentSlot + loopCount + 1].scanlines;
-                    slotsObject.slot[currentSlot + loopCount].scanlinesStrength = slotsObject.slot[currentSlot + loopCount + 1].scanlinesStrength;
-                    slotsObject.slot[currentSlot + loopCount].wantVdsLineFilter = slotsObject.slot[currentSlot + loopCount + 1].wantVdsLineFilter;
-                    slotsObject.slot[currentSlot + loopCount].wantStepResponse = slotsObject.slot[currentSlot + loopCount + 1].wantStepResponse;
-                    slotsObject.slot[currentSlot + loopCount].wantPeaking = slotsObject.slot[currentSlot + loopCount + 1].wantPeaking;
-                    // slotsObject.slot[currentSlot + loopCount].name = slotsObject.slot[currentSlot + loopCount + 1].name;
-                    strncpy(slotsObject.slot[currentSlot + loopCount].name, slotsObject.slot[currentSlot + loopCount + 1].name, 25);
-                    loopCount++;
+        if (!fromWebUi(request)) {
+            request->send(403);
+            return;
+        }
+        if (request->params() > 0 && request->getParam(0)->name().charAt(0) == '0') {
+            SerialM.println("Wait...");
+            result = true;
+        } else if (request->params() > 0) {
+            std::unique_ptr<SlotMetaArray> slots(new (std::nothrow) SlotMetaArray);
+            Ascii8 slot = uopt->presetSlot;
+            int currentSlot = slotIndexMap.indexOf((char)slot);
+            if (slots && currentSlot >= 0 && currentSlot < SLOTS_TOTAL && readSlots(*slots)) {
+                SlotMetaArray &slotsObject = *slots;
+                String slotName = String(slotsObject.slot[currentSlot].name).substring(0, 24);
+                for (const char *prefix : presetFilePrefixes) {
+                    SPIFFS.remove(String(prefix) + (char)slot);
                 }
-
-                File slotsBinaryFileWrite = SPIFFS.open(SLOTS_FILE, "w");
-                slotsBinaryFileWrite.write((byte *)&slotsObject, sizeof(slotsObject));
-                slotsBinaryFileWrite.close();
+                int i = currentSlot;
+                for (; i + 1 < SLOTS_TOTAL && i + 1 < (int)slotIndexMap.length(); i++) {
+                    char to = slotIndexMap[i], from = slotIndexMap[i + 1];
+                    bool moved = false;
+                    for (const char *prefix : presetFilePrefixes) {
+                        moved |= SPIFFS.rename(String(prefix) + from, String(prefix) + to);
+                    }
+                    if (!moved) {
+                        break; // the next slot has no presets: nothing more to move
+                    }
+                    slotsObject.slot[i] = slotsObject.slot[i + 1];
+                    slotsObject.slot[i].slot = i;
+                }
+                emptySlotMeta(slotsObject.slot[i], i); // the slot the last presets moved out of
+                result = writeSlots(slotsObject);
                 SerialM.println("Preset \"" + slotName + "\" removed");
-                result = true;
             }
         }
 
@@ -10887,17 +10899,32 @@ void startWebserver()
         request->send(200, "application/json", "true");
     });
 
+    // restore: one file per request. Answers false if the file couldn't be written whole (SPIFFS
+    // full, a name SPIFFS can't hold), so the web UI can say what is missing
+    static bool uploadFailed = false;
     server.on(
         "/spiffs/upload", HTTP_POST,
-        [](AsyncWebServerRequest *request) { request->send(200, "application/json", "true"); },
+        [](AsyncWebServerRequest *request) {
+            if (!fromWebUi(request)) {
+                request->send(403, "application/json", "false");
+                return;
+            }
+            request->send(uploadFailed ? 500 : 200, "application/json", uploadFailed ? "false" : "true");
+        },
         [](AsyncWebServerRequest *request, String filename, size_t index, uint8_t *data, size_t len, bool final) {
             if (!index) {
-                request->_tempFile = SPIFFS.open("/" + filename, "w");
+                // SPIFFS names hold 31 characters with the leading '/'; no folders
+                uploadFailed = !fromWebUi(request) || filename.length() == 0 || filename.length() > 30 ||
+                               filename.indexOf('/') >= 0;
+                if (!uploadFailed) {
+                    request->_tempFile = SPIFFS.open("/" + filename, "w");
+                    uploadFailed = !request->_tempFile;
+                }
             }
-            if (len) {
-                request->_tempFile.write(data, len);
+            if (len && !uploadFailed && request->_tempFile.write(data, len) != len) {
+                uploadFailed = true;
             }
-            if (final) {
+            if (final && request->_tempFile) {
                 request->_tempFile.close();
             }
         });
@@ -10938,6 +10965,10 @@ void startWebserver()
     });
 
     server.on("/spiffs/format", HTTP_GET, [](AsyncWebServerRequest *request) {
+        if (!fromWebUi(request)) {
+            request->send(403, "application/json", "false");
+            return;
+        }
         request->send(200, "application/json", SPIFFS.format() ? "true" : "false");
     });
 
@@ -11054,15 +11085,16 @@ void initUpdateOTA()
         else // U_SPIFFS
             type = "filesystem";
 
-        // NOTE: if updating SPIFFS this would be the place to unmount SPIFFS using SPIFFS.end()
-        SPIFFS.end();
+        if (ArduinoOTA.getCommand() != U_FLASH) {
+            SPIFFS.end(); // the filesystem image replaces it
+        }
         SerialM.println("Start updating " + type);
     });
     ArduinoOTA.onEnd([]() {
         SerialM.println("\nEnd");
     });
     ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
-        SerialM.printf("Progress: %u%%\r", (progress / (total / 100)));
+        SerialM.printf("Progress: %u%%\r", total ? (unsigned)((uint64_t)progress * 100 / total) : 0);
     });
     ArduinoOTA.onError([](ota_error_t error) {
         SerialM.printf("Error[%u]: ", error);
@@ -11076,6 +11108,7 @@ void initUpdateOTA()
             SerialM.println("Receive Failed");
         else if (error == OTA_END_ERROR)
             SerialM.println("End Failed");
+        SPIFFS.begin(); // in case a filesystem update had unmounted it: saving needs it
     });
     ArduinoOTA.begin();
     yield();
@@ -11168,13 +11201,26 @@ const uint8_t *loadPresetFromSPIFFS(byte forVideoMode)
         f.close();
     }
 
+    // a preset holds exactly sizeof(preset) values; a damaged or truncated file (restored from a
+    // bad backup, cut short by a full SPIFFS) would overrun the array or leave stale values
     char *tmp;
     uint16_t i = 0;
     tmp = strtok(&s[0], ",");
     while (tmp) {
-        preset[i++] = (uint8_t)atoi(tmp);
+        if (i < sizeof(preset)) {
+            preset[i] = (uint8_t)atoi(tmp);
+        }
+        i++;
         tmp = strtok(NULL, ",");
         yield(); // wifi stack
+    }
+    // the file ends "...,N,\n}": the last token is the line end
+    if (i != sizeof(preset) + 1 && i != sizeof(preset)) {
+        SerialM.printf("preset file damaged (%u values), using the built-in preset\n", i);
+        if (forVideoMode == 2 || forVideoMode == 4)
+            return pal_240p;
+        else
+            return ntsc_240p;
     }
 
     return preset;
