@@ -248,6 +248,29 @@ bool fromWebUi(AsyncWebServerRequest *request)
 }
 #endif
 
+// Web UI commands (/sc: serial commands, /uc: user commands), in the order they came. The
+// handlers run whenever the loop yields to the network; each command used to be one variable, so
+// a second command before the loop got to the first replaced it. One producer (the network), one
+// consumer (the loop): the head moves only after the entry is written.
+struct WebCommand {
+    char type; // 's' or 'u'
+    char command;
+};
+#define WEB_COMMAND_QUEUE 16
+static WebCommand webCommandQueue[WEB_COMMAND_QUEUE];
+static volatile uint8_t webCommandHead = 0, webCommandTail = 0;
+
+bool queueWebCommand(char type, char command)
+{
+    uint8_t next = (webCommandHead + 1) % WEB_COMMAND_QUEUE;
+    if (next == webCommandTail) {
+        return false; // full
+    }
+    webCommandQueue[webCommandHead] = {type, command};
+    webCommandHead = next;
+    return true;
+}
+
 // present: start in AP mode (chosen in the web UI) even though a network is saved
 #define WIFI_AP_FLAG_FILE "/wifi_ap.txt"
 static volatile bool restoreFiltersPending = false;
@@ -7937,7 +7960,15 @@ void runSyncWatcher()
             static uint8_t runsWithSogBadStatus = 0;
             static uint8_t oldHPLLState = 0;
             if (rto->syncTypeCsync == false) {
-                if (GBS::STATUS_INT_SOG_BAD::read()) { // SOG source unstable indicator
+                if (GBS::STATUS_INT_SOG_BAD::read() && GBS::STATUS_SYNC_PROC_HSACT::read() &&
+                    GBS::STATUS_SYNC_PROC_VSACT::read()) {
+                    // separate H and V sync are both there: the SOG flag is the green channel's
+                    // picture, not a source that changed to sync on green. Switching reset sources
+                    // such as the Minimal 64x4 and the Apple IIgs every minute or so (upstream
+                    // #661, #492)
+                    runsWithSogBadStatus = 0;
+                    resetInterruptSogBadBit();
+                } else if (GBS::STATUS_INT_SOG_BAD::read()) { // SOG source unstable indicator
                     runsWithSogBadStatus++;
                     //SerialM.print("test: "); SerialM.println(runsWithSogBadStatus);
                     if (runsWithSogBadStatus >= 4) {
@@ -8943,6 +8974,18 @@ void loop()
 #endif
 
     handleWiFi(0); // WiFi + OTA + WS + MDNS, checks for server enabled + started
+
+    // the next web UI command, once the previous one and any serial input are handled
+    if (webCommandTail != webCommandHead && userCommand == '@' && (serialCommand == '@' || serialCommand == 'D') &&
+        inputStage == 0 && !Serial.available()) {
+        const WebCommand &next = webCommandQueue[webCommandTail];
+        if (next.type == 's') {
+            serialCommand = next.command;
+        } else {
+            userCommand = next.command;
+        }
+        webCommandTail = (webCommandTail + 1) % WEB_COMMAND_QUEUE;
+    }
 
     // is there a command from Terminal or web ui?
     // Serial takes precedence
@@ -10754,15 +10797,18 @@ void startWebserver()
             if (params > 0) {
                 AsyncWebParameter *p = request->getParam(0);
                 //Serial.println(p->name());
-                serialCommand = p->name().charAt(0);
+                char command = p->name().charAt(0);
 
                 // hack, problem with '+' command received via url param
-                if (serialCommand == ' ') {
-                    serialCommand = '+';
+                if (command == ' ') {
+                    command = '+';
                 }
-                if (serialCommand == 'c' && !fromWebUi(request)) {
-                    serialCommand = '@'; // enabling OTA (no password) only from the web UI
-                    request->send(403);
+                if (command == 'c' && !fromWebUi(request)) {
+                    request->send(403); // enabling OTA (no password) only from the web UI
+                    return;
+                }
+                if (!queueWebCommand('s', command)) {
+                    request->send(503);
                     return;
                 }
             }
@@ -10780,7 +10826,10 @@ void startWebserver()
             if (params > 0) {
                 AsyncWebParameter *p = request->getParam(0);
                 //Serial.println(p->name());
-                userCommand = p->name().charAt(0);
+                if (!queueWebCommand('u', p->name().charAt(0))) {
+                    request->send(503);
+                    return;
+                }
             }
             request->send(200); // reply
         } else {
@@ -10814,7 +10863,7 @@ void startWebserver()
             }
         }
 
-        userCommand = 'u'; // next loop, set wifi station mode and restart device
+        queueWebCommand('u', 'u'); // next loop, set wifi station mode and restart device
     });
 
     server.on("/bin/slots.bin", HTTP_GET, [](AsyncWebServerRequest *request) {
