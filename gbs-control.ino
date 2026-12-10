@@ -1712,8 +1712,8 @@ void setRgbhvUpscaleWidth(uint16_t picture, uint16_t hActive, int16_t offset)
             GBS::VDS_HB_ST::write((sp + need) % rst);
         }
     }
-    // 1280x720 at 50 Hz lost its last 3 pixels to the window
-    int32_t rightSlack = tall ? 10 : (rto->presetID == 0x04 ? 16 : (rto->presetID == 0x13 ? 10 : 4)) + rgbhvWideExtra(shown, hActive);
+    // 1280x720 lost the last pixels to the window (at 50 Hz 3, VGA 640x480 at 60 Hz its right border)
+    int32_t rightSlack = tall ? 10 : (rto->presetID == 0x04 ? 16 : (rto->presetID == 0x13 || rto->presetID == 0x03 ? 10 : 4)) + rgbhvWideExtra(shown, hActive);
     closeRgbhvUpscaleWindow(left, shown, units, windowStart, windowEnd, rightSlack, false);
     SerialM.printf("width %u, hscale %u\n", width, (uint16_t)h1);
 }
