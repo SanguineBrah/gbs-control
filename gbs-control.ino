@@ -4057,9 +4057,10 @@ void applyBbcMicroPlacement()
 // Horizontally the line is sampled and read so that the 52 us an Amiga can fill keeps a TV's 4:3
 // shape at that scale, centred, where the presets allow it: 768x576 and 720x480 keep their 2x
 // (beyond 2x the scaler doubles some lines, and with the presets' memory clock it garbles).
-// 1920x1080 is for a display set to 4:3 (it squeezes the 16:9 width): 4x like the preset, so the
-// title-safe area is whole but the overscan's top and bottom are cut, and the line is widened by
-// VDS_HSCALE to the TV's shape once squeezed. PAL and NTSC are then the same height.
+// 1920x1080 is for a display set to 4:3 (it squeezes the 16:9 width): the line is widened by
+// VDS_HSCALE to the TV's shape once squeezed, and PAL and NTSC are the same size, as on a TV:
+// PAL at 4x and NTSC at 5x, so the title-safe area is whole and the overscan fills the rest of
+// the screen (its top and bottom are cut).
 struct Rgb15kPlacement {
     uint8_t presetID;
     int16_t down;          // output lines (VDS_VB), after the scale change
@@ -4078,19 +4079,26 @@ static const Rgb15kPlacement pal15kPlacements[] = {
     {0x14, 47, 49, 576, 2, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0}},
     // 1920x1080: a line shorter than the preset's makes the deinterlacer lose the field order, so
     // the ADC keeps its rate; the input formatter scales down (at the preset's width VDS_HSCALE
-    // garbles the picture) and VDS_HSCALE widens. A later line start (ifStart) would bring the
-    // line doubler's wrap into the picture, so the read window centres it
-    {0x15, -17, 0, 0, 4, 0, 0, {2400, 879, 312, 1190, 12, 1092, 150, 1262}, true},
+    // garbles the picture) and VDS_HSCALE widens. The line start (ifStart) is late enough that the
+    // line doubler's 1024 samples end before the right edge of the screen (an earlier one wraps
+    // other data onto it), and the read window centres the picture. The input formatter
+    // starts the frame later rather than the memory read (a later VDS_VB blanks the bottom lines)
+    {0x15, 0, 0, 0, 4, 0, 50, {2400, 879, 324, 1190, 19, 1099, 120, 1262}, true},
 };
 // NTSC: 240 lines (an Amiga's overscan reaches from line 21 to 261), at the presets' scale. It fills
-// 1280x960, 1280x720 and 720x480 exactly (visibleLines 0: the preset's display window).
+// 1280x960, 1280x720 and 720x480 exactly (visibleLines 0: the preset's display window); 1920x1080
+// is 5x (1200 lines, the picture is taller than the screen).
 static const Rgb15kPlacement ntsc15kPlacements[] = {
     {0x01, -23, 0, 0, 4, 0, 0, {0, 0, 0, 0, 495, 2527, 0, 0}}, // 1280x960
     {0x03, -12, 26, 720, 3, 0, 12, {0, 709, 0, 0, 579, 2000, 692, 2060}}, // 1280x720
     {0x04, -14, 0, 0, 2, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0}}, // 720x480
-    // 1920x1080: the line memory ends a fixed distance after the read starts, so the line starts
-    // late (the left border is dropped) for the title-safe area to fit before VDS_HSCALE widens it
-    {0x05, -24, 42, 1080, 4, 0, 0, {2780, 951, 404, 1380, 251, 1451, 338, 1417}, true},
+    // 1920x1080: 5x makes it PAL's size. VDS_HSCALE garbles below ~730 and the line doubler holds
+    // 1024 samples: at this ADC rate (2700) the widening stays above that and the samples just
+    // span the screen. The line start puts both ends of the line doubler off the screen (a later
+    // one leaves other lines' data at the left edge, an earlier one wraps it onto the right), the
+    // read window centres the picture and is long enough to reach the right edge of the screen;
+    // the display window is open across the whole screen
+    {0x05, -55, 42, 1080, 5, 410, 57, {2700, 735, 364, 1341, 86, 1532, 165, 1600}, true},
 };
 
 const Rgb15kPlacement *rgb15kPlacementFor(uint8_t presetID)
@@ -4170,11 +4178,17 @@ void applyRgb15kPlacement()
     if (p.visibleLines) {
         uint16_t sourceLines = rgbhvUpscaleBase == 2 ? 288 : 240;
         uint16_t picture = sourceLines * p.scale;
-        uint16_t margin = (p.visibleLines - picture) / 2;
-        uint16_t slack = margin < 2 ? margin : 2;
-        uint16_t top = p.visibleStart + margin;
-        GBS::VDS_DIS_VB_SP::write(top - 1 - slack);
-        GBS::VDS_DIS_VB_ST::write(top + picture + slack);
+        if (picture >= p.visibleLines) {
+            // taller than the screen (cropped by ifBlankStop and down): every line shows
+            GBS::VDS_DIS_VB_SP::write(p.visibleStart - 1);
+            GBS::VDS_DIS_VB_ST::write(p.visibleStart + p.visibleLines);
+        } else {
+            uint16_t margin = (p.visibleLines - picture) / 2;
+            uint16_t slack = margin < 2 ? margin : 2;
+            uint16_t top = p.visibleStart + margin;
+            GBS::VDS_DIS_VB_SP::write(top - 1 - slack);
+            GBS::VDS_DIS_VB_ST::write(top + picture + slack);
+        }
     }
     rgb15kLineStep = p.scale * 3 / 4;
     if (rto->motionAdaptiveDeinterlaceActive) {
