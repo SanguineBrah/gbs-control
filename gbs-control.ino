@@ -4439,6 +4439,9 @@ static const Rgb15kPlacement pal15kPlacements[] = {
 // is 4x (960 lines, with bars above and below).
 static const Rgb15kPlacement ntsc15kPlacements[] = {
     {0x01, -23, 0, 0, 4, 0, 0, {0, 0, 0, 0, 474, 2506, 0, 0}}, // 1280x960
+    // 1280x1024: 4x like 1280x960 (applyIntegerHeight()); the preset put the picture 34 lines below
+    // the centre, its bottom cut
+    {0x02, -34, 0, 0, 4, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0}},
     // 1280x720 and 720x480: the display window starts after the first few pixels of the line,
     // where an NTSC Amiga's alternate long and short lines make every other line dark
     {0x03, -12, 26, 720, 3, 0, 12, {0, 709, 0, 0, 548, 2010, 683, 2087}}, // 1280x720
