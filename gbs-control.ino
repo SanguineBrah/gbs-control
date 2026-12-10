@@ -3924,7 +3924,8 @@ void setPlacementSampling(const HorizontalPlacement *p)
     placementScaledLine = 0;
     uint16_t md = p->lineSamples ? GBS::PLLAD_MD::read() : 0;
     // a shorter line by the ADC clock would make the deinterlacer lose the field order: shorter
-    // lines are scaled down by the input formatter instead
+    // lines are scaled down by the input formatter instead (but that puts the end of every line
+    // one line lower, so the 15 kHz placements keep the presets' line)
     if (p->lineSamples > md) {
         GBS::PLLAD_MD::write(p->lineSamples);
         GBS::IF_HSYNC_RST::write(p->lineSamples / 2);
@@ -4065,10 +4066,13 @@ void applyBbcMicroPlacement()
 // (beyond 2x the scaler doubles some lines, and with the presets' memory clock it garbles). The
 // memory read centres, on every output, the 52 us from 10.4 to 62.4 us after HSync (NTSC; PAL
 // 10.5 to 62.5 us) that consoles and computers fill, so all of them fit without adjustment.
+// The line keeps the presets' sampling: a slower ADC clock makes the deinterlacer lose the
+// field order, and the input formatter's scale-down puts the end of every line one line lower
+// (the line doubler takes the scaled line's last samples into the next line).
 // 1920x1080 is for a display set to 4:3 (it squeezes the 16:9 width): the line is widened by
 // VDS_HSCALE to the TV's shape once squeezed. Both standards are 4x: NTSC's 240 lines are whole,
-// PAL shows 270 of its 288 (the overscan's top and bottom are cut) and its 52 us are a little
-// narrower than a TV's shape, so that they fit the screen's width.
+// PAL shows 270 of its 288 (the overscan's top and bottom are cut) and is a little narrower than
+// a TV's shape, so that it fits the screen's width. The line doubler holds about 51 of the 52 us.
 struct Rgb15kPlacement {
     uint8_t presetID;
     int16_t down;          // output lines (VDS_VB), after the scale change
@@ -4082,20 +4086,18 @@ struct Rgb15kPlacement {
 };
 static const Rgb15kPlacement pal15kPlacements[] = {
     // 1280x1024: the preset's input formatter starts the frame after the top of the overscan.
-    // VDS_HSCALE narrows the line to the TV's shape: the input formatter's scale-down would put
-    // the end of every line one line lower (the line doubler takes its last samples into the next)
+    // VDS_HSCALE narrows the line to the TV's shape
     {0x12, 105, 42, 1024, 3, 683, 40, {0, 689, 119, 0, 349, 2000, 370, 1884}},
-    // 1280x720: the capture runs on to the display window's end (memory beyond the captured line
-    // keeps an earlier picture)
-    {0x13, 3, 26, 720, 2, 0, 0, {2048, 1023, 0, 1006, 501, 1505, 622, 1473}},
+    // 1280x720: VDS_HSCALE is bypassed and can't narrow the line: it is about 13% wider than the
+    // TV's shape
+    {0x13, 3, 26, 720, 2, 0, 0, {0, 1023, 0, 0, 450, 1454, 560, 1530}},
     {0x14, 47, 49, 576, 2, 0, 0, {0, 0, 0, 0, 394, 2394, 0, 0}},
-    // 1920x1080: a line shorter than the preset's makes the deinterlacer lose the field order, so
-    // the ADC keeps its rate; the input formatter scales down (at the preset's width VDS_HSCALE
-    // garbles the picture) and VDS_HSCALE widens. The line start (ifStart) is late enough that the
-    // line doubler's 1024 samples end beyond the right edge of the picture (an earlier one wraps
-    // other data onto the screen), and the read window centres the picture. The input formatter
-    // starts the frame later rather than the memory read (a later VDS_VB blanks the bottom lines)
-    {0x15, 0, 0, 0, 4, 0, 39, {2400, 961, 232, 1190, 32, 1112, 120, 1262}, true},
+    // 1920x1080: the line doubler's 1024 samples hold 51.4 of the 52 us. The line start (ifStart)
+    // centres them on the picture, the read window centres the picture on the screen and the
+    // display window closes on them (beyond them the memory holds other lines' data). The input
+    // formatter starts the frame later rather than the memory read (a later VDS_VB blanks the
+    // bottom lines)
+    {0x15, 0, 0, 0, 4, 0, 39, {0, 1022, 271, 0, 62, 1142, 142, 1162}, true},
 };
 // NTSC: 240 lines (an Amiga's overscan reaches from line 21 to 261), at the presets' scale. It fills
 // 1280x960, 1280x720 and 720x480 exactly (visibleLines 0: the preset's display window); 1920x1080
@@ -4106,12 +4108,9 @@ static const Rgb15kPlacement ntsc15kPlacements[] = {
     // where an NTSC Amiga's alternate long and short lines make every other line dark
     {0x03, -12, 26, 720, 3, 0, 12, {0, 709, 0, 0, 548, 2010, 683, 2087}}, // 1280x720
     {0x04, -14, 0, 0, 2, 0, 0, {0, 0, 0, 0, 391, 2399, 536, 2502}}, // 720x480
-    // 1920x1080: 4x, as PAL. The input formatter scales the line down (2300 of the preset's 2558
-    // samples) so that the line doubler's 1024 samples hold it, and VDS_HSCALE widens it to the
-    // TV's shape (it garbles below ~730). The line start puts both ends of the line doubler off
-    // the picture (a later one leaves other lines' data at the left edge, an earlier one wraps
-    // it onto the right) and the read window centres the picture
-    {0x05, -24, 42, 1080, 4, 0, 0, {2300, 783, 120, 1142, 86, 1532, 165, 1509}, true},
+    // 1920x1080: 4x, as PAL; the line doubler's 1024 samples hold 50.9 of the 52 us, centred as
+    // for PAL
+    {0x05, -24, 42, 1080, 4, 0, 0, {0, 871, 280, 0, 201, 1600, 287, 1483}, true},
 };
 
 const Rgb15kPlacement *rgb15kPlacementFor(uint8_t presetID)
