@@ -1240,6 +1240,7 @@ uint8_t rgbhvUpscaleBaseMode(uint16_t sourceLines, float sourceRate)
     return 3;
 }
 
+void moveVdsReadStart(int16_t move);
 void setRgbhvUpscaleVPosition();
 void setRgbhvUpscaleHPosition(int16_t extra);
 bool setRgbhvUpscaleGeometry();
@@ -1758,10 +1759,9 @@ bool setRgbhvUpscaleGeometry()
     if (factor == 0 && verticalScaleIsInteger()) {
         shift += 2; // positions are measured with the line filter on, which delays the picture (see updateLineFilter())
     }
-    if ((int16_t)GBS::VDS_VB_ST::read() + shift >= 0 && (int16_t)GBS::VDS_VB_SP::read() + shift >= 0) {
-        GBS::VDS_VB_ST::write(GBS::VDS_VB_ST::read() + shift);
-        GBS::VDS_VB_SP::write(GBS::VDS_VB_SP::read() + shift);
-    }
+    // wrapping at the frame's end (a move past the read start used to be skipped, leaving the
+    // picture where the preset put it)
+    moveVdsReadStart(shift);
     if (picture + 8 < window) {
         // blank the rest; a few lines of slack keep sources that sit slightly off-centre whole
         GBS::VDS_DIS_VB_SP::write(pictureStart - 1 - 4);
