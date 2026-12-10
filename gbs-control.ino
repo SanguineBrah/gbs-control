@@ -7908,6 +7908,24 @@ void runSyncWatcher()
                 bool timingChanged = progressive &&
                                      (abs((int)sourceLines - (int)activePresetLineCount) > 3 ||
                                       vsyncPositive != activePresetVsyncPositive);
+                // a source can also go from 60 to 50 Hz (or back) with the same lines and sync,
+                // e.g. VESA 640x480 timing at a slower pixel clock: the base preset family follows
+                // the rate. Measuring it takes a field, so every 3 s, and two readings decide
+                static uint32_t lastRateCheck = 0;
+                static uint8_t rateMismatches = 0;
+                if (progressive && !timingChanged && millis() - lastRateCheck > 3000) {
+                    lastRateCheck = millis();
+                    float rate = rgbhvSourceFieldRate();
+                    if (rate > 0.0f && rgbhvUpscaleBaseMode(sourceLines, rate) != rgbhvUpscaleBase) {
+                        if (++rateMismatches >= 2) {
+                            rateMismatches = 0;
+                            timingChanged = true;
+                            SerialM.printf("source rate changed: %.2f Hz\n", rate);
+                        }
+                    } else {
+                        rateMismatches = 0;
+                    }
+                }
                 if (rgbhvUpscaleLineClass(sourceLines) != rgbhvUpscaleLineClass(activePresetLineCount) || timingChanged) {
                     // check thoroughly first
                     uint16_t firstDetectedSourceLines = sourceLines;
