@@ -11345,6 +11345,42 @@ void startWebserver()
         request->send(200, "application/json", SPIFFS.format() ? "true" : "false");
     });
 
+    // removes the files whose names aren't printable ASCII (only a damaged file system makes
+    // them; they can't be fetched or removed by name). Answers how many were removed
+    server.on("/spiffs/clean", HTTP_GET, [](AsyncWebServerRequest *request) {
+        if (!fromWebUi(request)) {
+            request->send(403, "application/json", "false");
+            return;
+        }
+        uint16_t removed = 0;
+        for (uint8_t pass = 0; pass < 8; pass++) {
+            // collect first: removing while listing skips entries
+            String names[8];
+            uint8_t n = 0;
+            Dir dir = SPIFFS.openDir("/");
+            while (n < 8 && dir.next()) {
+                String name = dir.fileName();
+                bool printable = name.length() > 0;
+                for (unsigned i = 0; i < name.length(); i++) {
+                    if ((uint8_t)name[i] < 0x20 || (uint8_t)name[i] > 0x7e) {
+                        printable = false;
+                    }
+                }
+                if (!printable) {
+                    names[n++] = name;
+                }
+            }
+            for (uint8_t i = 0; i < n; i++) {
+                removed += SPIFFS.remove(names[i]) ? 1 : 0;
+            }
+            if (n < 8) {
+                break;
+            }
+        }
+        SerialM.printf("removed %u files with damaged names\n", removed);
+        request->send(200, "application/json", String(removed));
+    });
+
     server.on("/wifi/status", HTTP_GET, [](AsyncWebServerRequest *request) {
         WiFiMode_t wifiMode = WiFi.getMode();
         // apSsid: the hotspot name this board uses in AP mode (unique per board)
@@ -11608,6 +11644,11 @@ void savePresetToSPIFFS()
 
         f.close();
         slot = result[2]; // got the slot to save to now
+        if (slotIndexMap.indexOf((char)slot) < 0) {
+            // a damaged preferences file: saving would make a file with a damaged name
+            SerialM.println(F("no valid preset slot selected, not saved"));
+            return;
+        }
     } else {
         // file not found, we don't know where to save this preset
         SerialM.println(F("please select a preset slot first!"));

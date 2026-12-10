@@ -604,6 +604,7 @@ const doBackup = () => {
     // restored by name: leave those files out, and any that fail to download, and say which
     const backupFiles = [];
     const left = [];
+    let damaged = 0;
     let done = 0;
     let total = 0;
     fetch("/spiffs/dir")
@@ -614,6 +615,7 @@ const doBackup = () => {
         }
         const readable = files.filter((path) => /^[\x20-\x7e]+$/.test(path));
         left.push(...files.filter((path) => readable.indexOf(path) < 0));
+        damaged = left.length;
         total = readable.length;
         const funcs = readable.map((path) => () => {
             return fetch(`/spiffs/download?file=${encodeURIComponent(path)}&${+new Date()}`)
@@ -659,7 +661,24 @@ const doBackup = () => {
         if (left.length) {
             gbsAlert(`Not in the backup (damaged or unreadable):\n${left
                 .map((path) => JSON.stringify(path))
-                .join("\n")}`).catch(() => { });
+                .join("\n")}`)
+                .then(() => {
+                if (!damaged) {
+                    return;
+                }
+                // the damaged names can't be removed by name: the board removes every one of them
+                return gbsPrompt(`Remove the ${damaged} file(s) with damaged names from the board? Type "remove" to confirm`).then((answer) => {
+                    if (answer.trim().toLowerCase() !== "remove") {
+                        return;
+                    }
+                    return fetch(`/spiffs/clean?${+new Date()}`, {
+                        headers: gbsHeaders,
+                    })
+                        .then((response) => response.json())
+                        .then((removed) => gbsAlert(`Removed ${removed} file(s) with damaged names`));
+                });
+            })
+                .catch(() => { });
         }
     })
         .catch((error) => {
