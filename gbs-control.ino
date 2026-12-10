@@ -6211,7 +6211,10 @@ void updateClampPosition()
     uint16_t oldClampST = GBS::SP_CS_CLP_ST::read();
     uint16_t oldClampSP = GBS::SP_CS_CLP_SP::read();
     float multiSt = rto->syncTypeCsync == 1 ? 0.032f : 0.010f;
-    float multiSp = rto->syncTypeCsync == 1 ? 0.174f : 0.058f;
+    // separate sync: the window counts from the end of HSync, so it must end within the shortest
+    // back porch (IBM EGA: 3.2% of the line; ending at 5.8% clamped its first 19 pixels to black and
+    // the white there faded the picture's top)
+    float multiSp = rto->syncTypeCsync == 1 ? 0.174f : 0.025f;
     uint16_t start = 1 + (accInHlength * multiSt); // HPERIOD_IF: *0.04 seems good
     uint16_t stop = 2 + (accInHlength * multiSp);  // HPERIOD_IF: *0.178 starts to creep into some EDTV modes
 
