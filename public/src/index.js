@@ -785,15 +785,16 @@ const wifiGetStatus = () => {
             GBSControl.ui.wifiApButton.classList.remove("gbs-button__secondary");
             GBSControl.ui.wifiStaButton.setAttribute("active", "");
             GBSControl.ui.wifiStaButton.classList.add("gbs-button__secondary");
-            GBSControl.ui.wifiStaSSID.innerHTML = `${GBSControl.wifi.ssid}`;
+            GBSControl.ui.wifiStaSSID.textContent = GBSControl.wifi.ssid; // anyone's text: not HTML
         }
     });
 };
 const wifiConnect = () => {
     const ssid = GBSControl.ui.wifiSSDInput.value;
     const password = GBSControl.ui.wifiPasswordInput.value;
-    if (!password.length) {
-        GBSControl.ui.wifiPasswordInput.classList.add("gbs-wifi__input--error");
+    // no password: an open network, or the saved network with its saved password
+    if (!ssid.length) {
+        GBSControl.ui.wifiSSDInput.classList.add("gbs-wifi__input--error");
         return;
     }
     const formData = new FormData();
@@ -810,20 +811,18 @@ const wifiConnect = () => {
             .catch(() => { });
     });
 };
-const wifiScanSSID = () => {
+// the board answers 202 while it scans (it starts a scan when none is running): ask again until
+// the list comes
+let wifiScanTries = 0;
+const wifiScanSSID = (retry) => {
+    if (retry !== true) {
+        wifiScanTries = 0;
+    }
     GBSControl.ui.wifiStaButton.setAttribute("disabled", "");
     GBSControl.ui.wifiListTable.innerHTML = "";
-    if (!GBSControl.scanSSIDDone) {
-        fetch(`/wifi/list?${+new Date()}`).then(() => {
-            GBSControl.scanSSIDDone = true;
-            setTimeout(wifiScanSSID, 3000);
-        });
-        return;
-    }
     fetch(`/wifi/list?${+new Date()}`)
-        .then((e) => e.text())
+        .then((e) => (e.status === 202 ? Promise.reject("scanning") : e.text()))
         .then((result) => {
-        GBSControl.scanSSIDDone = false;
         return result.length
             ? result.split("\n").map((line) => {
                 // strength,encrypted,SSID: the SSID is the rest, commas and all
@@ -850,6 +849,14 @@ const wifiScanSSID = () => {
             GBSControl.ui.wifiList.removeAttribute("hidden");
             GBSControl.ui.wifiConnect.setAttribute("hidden", "");
         }
+    })
+        .catch((reason) => {
+        if (reason === "scanning" && ++wifiScanTries < 15) {
+            setTimeout(() => wifiScanSSID(true), 1000); // the scan isn't finished yet
+        }
+        else {
+            GBSControl.ui.wifiStaButton.removeAttribute("disabled");
+        }
     });
 };
 const wifiSelectSSID = (event) => {
@@ -863,13 +870,14 @@ const wifiSetAPMode = () => {
     if (GBSControl.wifi.mode === "ap") {
         return;
     }
+    // the saved network is kept: choosing it again with no password returns to it
     const formData = new FormData();
-    formData.append("n", "dummy");
+    formData.append("ap", "1");
     fetch("/wifi/connect", {
         method: "POST",
         body: formData,
     }).then(() => {
-        gbsAlert("Switching to AP mode. Please connect to gbscontrol SSID and then click OK")
+        gbsAlert(`Switching to AP mode. Please connect to the ${GBSControl.wifi.apSsid || "gbscontrol"} network and then click OK`)
             .then(() => {
             window.location.href = "http://192.168.4.1";
         })

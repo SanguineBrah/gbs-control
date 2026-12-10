@@ -248,6 +248,10 @@ bool fromWebUi(AsyncWebServerRequest *request)
 }
 #endif
 
+// present: start in AP mode (chosen in the web UI) even though a network is saved
+#define WIFI_AP_FLAG_FILE "/wifi_ap.txt"
+static volatile bool restoreFiltersPending = false;
+
 static const char *const presetFilePrefixes[] = {
     "/preset_ntsc.", "/preset_pal.", "/preset_ntsc_480p.", "/preset_pal_576p.", "/preset_ntsc_720p.",
     "/preset_ntsc_1080p.", "/preset_medium_res.", "/preset_vga_upscale.", "/preset_unknown."};
@@ -9822,6 +9826,19 @@ void loop()
         }
     }
 
+    if (restoreFiltersPending) {
+        // a slot's filters, restored from the web UI (/gbs/restore-filters)
+        restoreFiltersPending = false;
+        GBS::VDS_PK_Y_H_BYPS::write(uopt->wantPeaking ? 0 : 1);
+        GBS::VDS_UV_STEP_BYPS::write(uopt->wantStepResponse && rto->presetID != 0x05 && rto->presetID != 0x15 ? 0 : 1);
+        if (rto->scanlinesEnabled) {
+            disableScanlines(); // the loop turns them on again, with the restored strength, if wanted
+        }
+        SerialM.print(F("slot filters restored, scanlines "));
+        SerialM.println(uopt->wantScanlines ? F("on") : F("off"));
+        saveUserPrefs();
+    }
+
     if (userCommand != '@') {
         handleType2Command(userCommand);
         userCommand = '@'; // in case we handled web server command
@@ -10771,20 +10788,30 @@ void startWebserver()
         }
     });
 
+    // n: network to join, p: its password. The saved network with no password keeps its saved
+    // password; another one with no password is joined as an open network. ap=1: restart in AP
+    // mode, keeping the saved network for later (it used to be overwritten with "dummy").
     server.on("/wifi/connect", HTTP_POST, [](AsyncWebServerRequest *request) {
         AsyncWebServerResponse *response =
             request->beginResponse(200, "application/json", "true");
         request->send(response);
 
-        if (request->arg("n").length()) {     // n holds ssid
-            if (request->arg("p").length()) { // p holds password
-                // false = only save credentials, don't connect
-                WiFi.begin(request->arg("n").c_str(), request->arg("p").c_str(), 0, 0, false);
-            } else {
-                WiFi.begin(request->arg("n").c_str(), emptyString, 0, 0, false);
+        if (request->arg("ap") == "1") {
+            File f = SPIFFS.open(WIFI_AP_FLAG_FILE, "w");
+            if (f) {
+                f.print("1");
+                f.close();
             }
         } else {
-            WiFi.begin();
+            SPIFFS.remove(WIFI_AP_FLAG_FILE);
+            const String &ssid = request->arg("n");
+            const String &password = request->arg("p");
+            if (ssid.length() && !(password.length() == 0 && ssid == WiFi.SSID())) {
+                // false = only save credentials, don't connect
+                WiFi.begin(ssid.c_str(), password.c_str(), 0, 0, false);
+            } else {
+                WiFi.begin();
+            }
         }
 
         userCommand = 'u'; // next loop, set wifi station mode and restart device
@@ -10982,15 +11009,15 @@ void startWebserver()
             Dir dir = SPIFFS.openDir("/");
             String output = "[";
 
+            // (no delay() here: this runs in the network's own context)
             while (dir.next()) {
+                if (output.length() > 1) {
+                    output += ",";
+                }
                 output += jsonString(dir.fileName(), true);
-                output += ",";
-                delay(1); // wifi stack
             }
 
             output += "]";
-
-            output.replace(",]", "]");
 
             request->send(200, "application/json", output);
             return;
@@ -11026,22 +11053,13 @@ void startWebserver()
             }
 
             uopt->wantScanlines = slotsObject.slot[currentSlot].scanlines;
-
-            SerialM.print(F("slot: "));
-            SerialM.println(uopt->presetSlot);
-            SerialM.print(F("scanlines: "));
-            if (uopt->wantScanlines) {
-                SerialM.println(F("on (Line Filter recommended)"));
-            } else {
-                disableScanlines();
-                SerialM.println("off");
-            }
-            saveUserPrefs();
-
             uopt->scanlineStrength = slotsObject.slot[currentSlot].scanlinesStrength;
             uopt->wantVdsLineFilter = slotsObject.slot[currentSlot].wantVdsLineFilter;
             uopt->wantStepResponse = slotsObject.slot[currentSlot].wantStepResponse;
             uopt->wantPeaking = slotsObject.slot[currentSlot].wantPeaking;
+            // applied and saved by the main loop: register writes from here could interleave
+            // with its own (this runs whenever the loop yields to the network)
+            restoreFiltersPending = true;
             result = true;
         }
 
@@ -11052,8 +11070,10 @@ void startWebserver()
     //webSocket.onEvent(webSocketEvent);
 
     persWM.setConnectNonBlock(true);
-    if (WiFi.SSID().length() == 0) {
-        // no stored network to connect to > start AP mode right away
+    // SPIFFS is mounted properly (formatted if broken) later in setup; mounting it here only reads
+    bool apRequested = SPIFFS.begin() && SPIFFS.exists(WIFI_AP_FLAG_FILE);
+    if (WiFi.SSID().length() == 0 || apRequested) {
+        // no stored network to connect to, or AP mode chosen in the web UI > start AP mode right away
         persWM.setupWiFiHandlers();
         persWM.startApMode();
     } else {

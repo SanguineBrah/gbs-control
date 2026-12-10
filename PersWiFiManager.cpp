@@ -105,9 +105,13 @@ void PersWiFiManager::setupWiFiHandlers()
         //scan for wifi networks
         int n = WiFi.scanComplete();
         String s = "";
-        if (n == -2) {
-            WiFi.scanNetworks(true);
-        } else if (n) {
+        if (n == -2 || n == -1) {
+            if (n == -2) {
+                WiFi.scanNetworks(true); // no scan running or finished: start one
+            }
+            request->send(202, "text/plain", ""); // scanning: ask again
+            return;
+        } else if (n > 0) {
             //build array of indices
             int ix[n];
             for (int i = 0; i < n; i++)
@@ -134,6 +138,8 @@ void PersWiFiManager::setupWiFiHandlers()
             }
             // don't cache found ssid's
             WiFi.scanDelete();
+        } else {
+            WiFi.scanDelete(); // nothing found: the next request scans again
         }
         //send string to client
         request->send(200, "text/plain", s);
