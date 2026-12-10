@@ -473,9 +473,18 @@ void externalClockGenResetClock()
     SerialM.println(rto->freqExtClockGen);
 }
 
+// The clock generator runs the output at the source's rate (no torn or repeated frames). With
+// Force 60 Hz on and a 60 Hz preset loaded, it runs it at 60 Hz instead: following the source
+// made a PAL source 50 Hz again (the option did nothing on boards with a clock generator) and left
+// sources such as 57.5 Hz arcade boards at rates many TVs reject. Frames are then repeated or
+// dropped, as on boards without one. 50 Hz presets keep following the source (60 Hz would clock
+// them 20% faster, past what the 1080p preset's pixel clock allows).
+static bool clockGenForced60 = false;
+
 void externalClockGenSyncInOutRate()
 {
     fsDebugPrintf("externalClockGenSyncInOutRate()\n");
+    clockGenForced60 = false;
 
     if (!rto->extClockGenDetected) {
         return;
@@ -507,13 +516,15 @@ void externalClockGenSyncInOutRate()
     uint32_t old = rto->freqExtClockGen;
     FrameSync::initFrequency(ofr, old);
 
-    setExternalClockGenFrequencySmooth((sfr / ofr) * rto->freqExtClockGen);
+    clockGenForced60 = uopt->PalForce60 && rto->presetID < 0x10 && (sfr < 59.0f || sfr > 61.0f);
+    float target = clockGenForced60 ? 60.0f : sfr;
+    setExternalClockGenFrequencySmooth((target / ofr) * rto->freqExtClockGen);
 
     int32_t diff = rto->freqExtClockGen - old;
 
     SerialM.print(F("source Hz: "));
     SerialM.print(sfr, 5);
-    SerialM.print(F(" new out: "));
+    SerialM.print(clockGenForced60 ? F(" forced 60, new out: ") : F(" new out: "));
     SerialM.print(getOutputFrameRate(), 5);
     SerialM.print(F(" clock: "));
     SerialM.print(rto->freqExtClockGen);
@@ -9819,7 +9830,7 @@ void loop()
     }
 
     // run FrameTimeLock if enabled
-    if (uopt->enableFrameTimeLock && rto->sourceDisconnected == false && rto->autoBestHtotalEnabled &&
+    if (uopt->enableFrameTimeLock && !clockGenForced60 && rto->sourceDisconnected == false && rto->autoBestHtotalEnabled &&
         rto->syncWatcherEnabled && FrameSync::ready() && millis() - lastVsyncLock > FrameSyncAttrs::lockInterval && rto->continousStableCounter > 20 && rto->noSyncCounter == 0)
     {
         uint16_t htotal = GBS::STATUS_SYNC_PROC_HTOTAL::read();

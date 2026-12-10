@@ -798,11 +798,12 @@
               </tr>
               <tr>
                 <td>
-                  Output Frame Rate: Force PAL 50Hz to 60Hz
+                  Output Frame Rate: Force 60Hz
                   <!-- prettier-ignore -->
                   <ul class="gbs-help">
                     <li>If your TV does not support 50Hz sources (displaying unknown format, no matter the preset), try this option.
                     </li>
+                    <li>With a clock generator installed, the output also runs at 60Hz for other sources your TV may reject, such as 57.5Hz arcade boards; otherwise the output follows the source.</li>
                     <li>The frame rate will not be as smooth. Reboot required.</li>
                   </ul>
                 </td>
@@ -822,7 +823,7 @@
                   <!-- prettier-ignore -->
                   <ul class="gbs-help">
                     <li>By default the external clock generator is enabled when installed.</li>
-                    <li>You can disable it if you have issues with other options, e.g  Force PAL 50Hz to 60Hz.
+                    <li>You can disable it if you have issues with other options.
                     Reboot required.</li>
                   </ul>
                 </td>
