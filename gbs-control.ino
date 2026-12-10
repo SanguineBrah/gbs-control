@@ -1256,16 +1256,18 @@ void applyRgbhvUpscalePreset(uint8_t baseMode)
         GBS::VDS_VB_SP::write(GBS::VDS_VB_SP::read() + 51);
     }
 
+    // the line starts at HSync's rising edge: its end for a negative HSync, its start for a
+    // positive one (VGA 640x350 sat a sync width right, its line's end past what the 1080p preset
+    // keeps; IBM CGA 5.6 us right of where the 15 kHz placements put a TV picture). Start lines
+    // at the end of HSync for both.
+    GBS::SP_HS2PLL_INV_REG::write(GBS::STATUS_SYNC_PROC_HSPOL::read());
+
     if (baseMode == 3 || baseMode == 4) {
         // base preset was "3" / no line doubling
         // info: actually the position needs to be adjusted based on hor. freq or "h:" value (todo!)
         GBS::IF_HB_ST2::write(0x08);  // patches
         GBS::IF_HB_SP2::write(0x68);  // image
         GBS::IF_HBIN_SP::write(0x50); // position
-        // the line starts at HSync's rising edge: its end for a negative HSync, its start for a
-        // positive one (VGA 640x350 sat a sync width right, its line's end past what the 1080p
-        // preset keeps). Start lines at the end of HSync for both.
-        GBS::SP_HS2PLL_INV_REG::write(GBS::STATUS_SYNC_PROC_HSPOL::read());
         if (rto->presetID == 0x05) {
             // the 1080p preset samples 2558 per line: a VGA line's active 80% then runs past the
             // capture (the right edge was cut) and comes out 10% wider than 4:3. Sample like the
