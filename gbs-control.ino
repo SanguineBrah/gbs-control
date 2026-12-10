@@ -4504,6 +4504,10 @@ static const Rgb15kPlacement pal15kPlacements[] = {
     // 1280x1024: the preset's input formatter starts the frame after the top of the overscan.
     // VDS_HSCALE narrows the line to the TV's shape
     {0x12, 105, 42, 1024, 3, 683, 40, {0, 689, 119, 0, 349, 2000, 370, 1884}},
+    // 1280x960 (Match Preset off): 3x like 1280x1024, the line widened to the TV's shape at 864
+    // lines (1152 pixels) and centred; the display window starts after the memory's leftover of
+    // the previous line
+    {0x11, 67, 36, 960, 3, 683, 40, {0, 643, 119, 0, 398, 2049, 506, 2052}},
     // 1280x720: VDS_HSCALE is bypassed and can't narrow the line: it is about 13% wider than the
     // TV's shape
     {0x13, 3, 26, 720, 2, 0, 0, {0, 1023, 0, 0, 450, 1454, 560, 1530}},
@@ -6486,6 +6490,9 @@ void setOutModeHdBypass(bool regsInitialized)
 
     rto->autoBestHtotalEnabled = false; // disable while in this mode
     rto->outModeHdBypass = 1;           // skips waiting at end of doPostPresetLoadSteps
+    // no scaler placement in bypass: deinterlace on/off must not move the VDS read start
+    bbcMicroLineStep = 0;
+    rgb15kLineStep = 0;
 
     externalClockGenResetClock();
     updateSpDynamic(0);
@@ -7081,9 +7088,11 @@ void enableMotionAdaptDeinterlace()
     //GBS::MADPT_EN_UV_DEINT::write(0);   // 2_3a 0
     //GBS::MADPT_EN_STILL_FOR_NRD::write(1); // 2_3a 3 (new)
 
-    if (rto->videoStandardInput == 1)
+    // 15 kHz RGB/HV (mode 14) uses its NTSC/PAL base's coefficient
+    uint8_t standard = rto->videoStandardInput == 14 ? rgbhvUpscaleBase : rto->videoStandardInput;
+    if (standard == 1)
         GBS::MADPT_VTAP2_COEFF::write(6); // 2_19 vertical filter
-    if (rto->videoStandardInput == 2)
+    if (standard == 2)
         GBS::MADPT_VTAP2_COEFF::write(4);
 
     //GBS::RFF_WFF_STA_ADDR_A::write(0);
