@@ -16,6 +16,9 @@
 #include <DNSServer.h>
 
 #define WIFI_CONNECT_TIMEOUT 45
+// after falling back to AP mode: try the saved network again this often, for this long
+#define WIFI_RETRY_INTERVAL_MS 60000UL
+#define WIFI_RETRY_DURATION_MS 20000UL
 
 class PersWiFiManager
 {
@@ -52,6 +55,12 @@ private:
 
     bool _connectNonBlock;
     unsigned long _connectStartTime;
+
+    bool _apFallback = false;  // AP mode because the saved network wasn't found
+    bool _apRetrying = false;  // trying the saved network now, AP still up
+    unsigned long _apRetryTime = 0;
+
+    void handleApFallback();
 
     WiFiChangeHandlerFunction _connectHandler;
     WiFiChangeHandlerFunction _apHandler;

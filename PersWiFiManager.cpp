@@ -27,6 +27,7 @@ PersWiFiManager::PersWiFiManager(AsyncWebServer &s, DNSServer &d)
 bool PersWiFiManager::attemptConnection(const String &ssid, const String &pass)
 {
     //attempt to connect to wifi
+    _apFallback = _apRetrying = false; // this attempt's own timeout decides now
     WiFi.mode(WIFI_STA);
     WiFi.hostname(device_hostname_partial); // _full // before WiFi.begin();
     if (ssid.length()) {
@@ -51,6 +52,10 @@ bool PersWiFiManager::attemptConnection(const String &ssid, const String &pass)
 
 void PersWiFiManager::handleWiFi()
 {
+    if (_apFallback) {
+        handleApFallback();
+        return;
+    }
     if (!_connectStartTime)
         return;
 
@@ -65,9 +70,48 @@ void PersWiFiManager::handleWiFi()
     if ((WiFi.status() == WL_CONNECT_FAILED) || ((WiFi.status() != WL_CONNECTED) && ((millis() - _connectStartTime) > (1000 * WIFI_CONNECT_TIMEOUT)))) {
         startApMode();
         _connectStartTime = 0; //reset connect start time
+        // the saved network may only be late (a router still starting): keep trying it
+        _apFallback = true;
+        _apRetryTime = millis();
     }
 
 } //handleWiFi
+
+// In AP mode after the saved network wasn't found: every WIFI_RETRY_INTERVAL_MS, while nobody is
+// connected to the AP, look for the saved network for WIFI_RETRY_DURATION_MS with the AP still up;
+// once connected, continue in station mode. It used to stay in AP mode until a restart (upstream
+// #690, #581). The mode changes aren't stored (they would write the flash every minute), and the
+// saved network is never cleared (WiFi.disconnect() would).
+void PersWiFiManager::handleApFallback()
+{
+    unsigned long now = millis();
+    if (_apRetrying) {
+        if (WiFi.status() == WL_CONNECTED) {
+            _apFallback = _apRetrying = false;
+            _dnsServer->stop();
+            WiFi.persistent(false);
+            WiFi.mode(WIFI_STA);
+            WiFi.persistent(true);
+            if (_connectHandler)
+                _connectHandler();
+        } else if (now - _apRetryTime > WIFI_RETRY_DURATION_MS) {
+            _apRetrying = false;
+            _apRetryTime = now;
+            WiFi.persistent(false);
+            WiFi.mode(WIFI_AP); // stop looking; the AP stays
+            WiFi.persistent(true);
+        }
+        return;
+    }
+    if (now - _apRetryTime > WIFI_RETRY_INTERVAL_MS && WiFi.softAPgetStationNum() == 0) {
+        _apRetrying = true;
+        _apRetryTime = now;
+        WiFi.persistent(false);
+        WiFi.mode(WIFI_AP_STA);
+        WiFi.begin(); // the saved network
+        WiFi.persistent(true);
+    }
+} //handleApFallback
 
 void PersWiFiManager::startApMode()
 {
