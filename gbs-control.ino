@@ -543,15 +543,24 @@ void externalClockGenSyncInOutRate()
     uint32_t old = rto->freqExtClockGen;
     FrameSync::initFrequency(ofr, old);
 
-    clockGenForced60 = uopt->PalForce60 && rto->presetID < 0x10 && (sfr < 59.0f || sfr > 61.0f);
+    // The TV5725 DAC is rated for a 162 MHz pixel clock (programming guide 12.2, DAC AC
+    // characteristics). 1280x960 and the 60 Hz 1280x1024 preset already run at 162 MHz at 60 Hz,
+    // so a 70-85 Hz VGA source would clock them 17-42% past it (at 85 Hz, 230 MHz, the output
+    // stopped; at 190 MHz WiFi lost data). Such presets hold 60 Hz instead, or 50 Hz if 60 is over too.
+    const float dacMaxHz = 162500000.0f;
+    bool overDac = (sfr / ofr) * rto->freqExtClockGen > dacMaxHz && sfr > 61.0f;
+    clockGenForced60 = overDac || (uopt->PalForce60 && rto->presetID < 0x10 && (sfr < 59.0f || sfr > 61.0f));
     float target = clockGenForced60 ? 60.0f : sfr;
+    if (overDac && (60.0f / ofr) * rto->freqExtClockGen > dacMaxHz) {
+        target = 50.0f;
+    }
     setExternalClockGenFrequencySmooth((target / ofr) * rto->freqExtClockGen);
 
     int32_t diff = rto->freqExtClockGen - old;
 
     SerialM.print(F("source Hz: "));
     SerialM.print(sfr, 5);
-    SerialM.print(clockGenForced60 ? F(" forced 60, new out: ") : F(" new out: "));
+    SerialM.print(overDac ? F(" held (DAC 162 MHz), new out: ") : clockGenForced60 ? F(" forced 60, new out: ") : F(" new out: "));
     SerialM.print(getOutputFrameRate(), 5);
     SerialM.print(F(" clock: "));
     SerialM.print(rto->freqExtClockGen);
