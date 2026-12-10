@@ -1244,9 +1244,18 @@ void applyRgbhvUpscalePreset(uint8_t baseMode)
         GBS::IF_HB_ST2::write(0x08);  // patches
         GBS::IF_HB_SP2::write(0x68);  // image
         GBS::IF_HBIN_SP::write(0x50); // position
+        // the line starts at HSync's rising edge: its end for a negative HSync, its start for a
+        // positive one (VGA 640x350 sat a sync width right, its line's end past what the 1080p
+        // preset keeps). Start lines at the end of HSync for both.
+        GBS::SP_HS2PLL_INV_REG::write(GBS::STATUS_SYNC_PROC_HSPOL::read());
         if (rto->presetID == 0x05) {
-            GBS::IF_HB_ST2::write(0x480);
-            GBS::IF_HB_SP2::write(0x8E);
+            // the 1080p preset samples 2558 per line: a VGA line's active 80% then runs past the
+            // capture (the right edge was cut) and comes out 10% wider than 4:3. Sample like the
+            // other 60 Hz presets
+            GBS::PLLAD_MD::write(2345);
+            GBS::IF_HSYNC_RST::write(2345 / 2);
+            GBS::IF_LINE_SP::write(2345 / 2 + 1 + 0x40);
+            latchPLLAD();
         }
 
         float sfr = getSourceFieldRate(0);
@@ -1306,11 +1315,10 @@ void setRgbhvUpscaleVPosition()
     GBS::VDS_VB_SP::write(GBS::VDS_VB_SP::read() + down);
 }
 
-// Horizontal position for scaling RGB/HV 60 Hz sources of 380 to 535 lines. The 480p presets are
-// centred for CEA 720x480 timing, whose active video starts 14% into the line; VESA 640x480 starts
-// 18% in and is centred 58% in, so the picture came out right of centre (71 pixels at 1280x960).
-// Shifts in VDS_HB units (1.5 per output pixel at 1280x960/1024 and 720p, 0.7 at 1920x1080),
-// measured with VESA 640x480 at 60 Hz. 1920x1080 has its own IF_HB patch, which overshoots.
+// Horizontal position for scaling RGB/HV 60 Hz sources of 380 to 535 lines: centres VESA 640x480
+// (centred 58% into its line) in the output's display window, which the presets put where the
+// output standard has its active video. Shifts in VDS_HB units (1.5 per output pixel at
+// 1280x960/1024 and 720p, 0.7 at 1920x1080), measured with VESA 640x480 at 60 Hz.
 void setRgbhvUpscaleHPosition(int16_t extra)
 {
     if (rto->presetID >= 0x10) {
@@ -1318,11 +1326,11 @@ void setRgbhvUpscaleHPosition(int16_t extra)
     }
     int16_t shift;
     switch (rto->presetID) {
-        case 0x01: shift = -106; break; // 1280x960
-        case 0x02: shift = -98; break;  // 1280x1024
-        case 0x03: shift = -60; break;  // 1280x720
-        case 0x04: shift = -130; break; // 720x480
-        case 0x05: shift = 27; break;   // 1920x1080
+        case 0x01: shift = 9; break;    // 1280x960
+        case 0x02: shift = 17; break;   // 1280x1024
+        case 0x03: shift = 23; break;   // 1280x720
+        case 0x04: shift = -11; break;  // 720x480
+        case 0x05: shift = 39; break;   // 1920x1080
         default: return;
     }
     shift += extra;
@@ -1340,17 +1348,21 @@ struct RgbhvSourceTiming {
     uint8_t vsToActive;   // lines from the start of VSync to the first active line, as the
                           // input formatter counts them (measured where it differs from the standard)
     uint16_t hCentre;     // centre of the active picture, 1/1000 line after the start of HSync
+    uint16_t hActive;     // active part of the line, 1/1000
 };
+// The Atari ST entry's porches are an estimate (active 640 of 896 pixels, 400 of 501 lines),
+// not yet checked against the machine.
 static const RgbhvSourceTiming rgbhvSourceTimings[] = {
-    {525, 60, -1, 480, 35, 580}, // VESA 640x480@60
-    {520, 73, -1, 480, 31, 587}, // VESA 640x480@72
-    {500, 75, -1, 480, 19, 600}, // VESA 640x480@75
-    {509, 85, -1, 480, 28, 548}, // VESA 640x480@85
-    {449, 70, 1, 400, 34, 580},  // VGA 720x400@70, 640x400@70 (standard: 37)
-    {449, 70, 0, 350, 61, 580},  // VGA 640x350@70 (standard: 62)
-    {446, 85, -1, 400, 45, 577}, // VESA 720x400@85
-    {445, 85, 1, 400, 44, 577},  // VESA 640x400@85
-    {445, 85, 0, 350, 63, 577},  // VESA 640x350@85
+    {525, 60, -1, 480, 35, 580, 800}, // VESA 640x480@60
+    {520, 73, -1, 480, 31, 587, 769}, // VESA 640x480@72
+    {500, 75, -1, 480, 19, 600, 762}, // VESA 640x480@75
+    {509, 85, -1, 480, 28, 548, 769}, // VESA 640x480@85
+    {449, 70, 1, 400, 34, 580, 800},  // VGA 720x400@70, 640x400@70 (standard: 37)
+    {449, 70, 0, 350, 61, 580, 800},  // VGA 640x350@70 (standard: 62)
+    {446, 85, -1, 400, 45, 577, 769}, // VESA 720x400@85
+    {445, 85, 1, 400, 44, 577, 769},  // VESA 640x400@85
+    {445, 85, 0, 350, 63, 577, 769},  // VESA 640x350@85
+    {501, 71, -1, 400, 67, 598, 714}, // Atari ST high resolution (mono) 640x400@71
 };
 
 // index into rgbhvSourceTimings, -1 if the timing isn't known
@@ -1388,6 +1400,115 @@ static const RgbhvOutputArea rgbhvOutputAreas[] = {
     {0x05, 42, 1080, 0}, // 1920x1080
 };
 
+// The presets stretch the active part of a VGA line to the width of 640x480 at their scale (4:3
+// of 960 lines at 1280x960/1024, 16:9 at 1280x720), whatever the source's height and active part.
+// Set the horizontal scale so the picture is 4:3 of its height, centred, with the memory read and
+// display window closed on it (beyond the line's data the read shows other lines; at 1920x1080 the
+// memory read starts before the line).
+// Measured with 512x384 at 1.25x the preset scale: narrowing moves the picture towards a point
+// 1210 read units (at scale 512) left of its centre.
+// offset: how far (1/1000 of the source line) the source's picture centre is left of VESA
+// 640x480@60's, which setRgbhvUpscaleHPosition() centres.
+void setRgbhvUpscaleWidth(uint16_t picture, uint16_t hActive, int16_t offset)
+{
+    uint32_t k;         // scale x picture lines that makes 640x480@60 4:3 (0: the scale is bypassed)
+    uint16_t outWidth;  // output pixels
+    uint16_t units;     // VDS horizontal units per 1000 output pixels
+    uint16_t centre;    // display window position of the output's centre
+    uint16_t lineUnits; // VDS horizontal units a whole source line spans at scale 512
+    switch (rto->presetID) {
+        case 0x01: // 1280x960
+            k = 491520, outWidth = 1280, units = 1502, centre = 1603, lineUnits = 2403;
+            break;
+        case 0x02: // 1280x1024
+            k = 491520, outWidth = 1280, units = 1502, centre = 1511, lineUnits = 2403;
+            break;
+        case 0x03: // 1280x720
+            k = 491520, outWidth = 1280, units = 1456, centre = 1376, lineUnits = 2330;
+            break;
+        case 0x04: // 720x480: 4:3 is 704 pixels (the preset's 512 made 640x480 13% narrower)
+            k = 219360, outWidth = 720, units = 2999, centre = 1500, lineUnits = 2699;
+            break;
+        case 0x05: // 1920x1080
+            k = 0, outWidth = 1920, units = 725, centre = 886, lineUnits = 2328;
+            break;
+        default:
+            return;
+    }
+    if (k == 0) {
+        // the scale is bypassed here (1:1 at 2345 samples per line; enabling it shreds the
+        // picture): narrow the picture by sampling fewer pixels per line instead, which shrinks it
+        // towards the end of HSync (half a line left of the centre). It can't be widened, see
+        // rgbhvFillLines().
+        uint16_t width = picture * 4 / 3, full = (uint32_t)1600 * hActive / 1000;
+        if (width > full) {
+            width = full;
+        }
+        int32_t line = lineUnits / 2, scaled = line;
+        if (width + 8 < full) {
+            uint16_t md = (uint32_t)2345 * width / full;
+            GBS::PLLAD_MD::write(md);
+            GBS::IF_HSYNC_RST::write(md / 2);
+            GBS::IF_LINE_SP::write(md / 2 + 1 + 0x40);
+            latchPLLAD();
+            scaled = line * md / 2345;
+            SerialM.printf("width %u, ADC %u per line\n", width, md);
+        }
+        int16_t shift = (line - scaled) / 2 + (int32_t)offset * scaled / 1000;
+        shiftHorizontal(abs(shift), shift < 0);
+        if (width + 32 < outWidth) {
+            // the memory read can't end sooner here (an earlier end shreds the picture): close the
+            // display window on the picture instead (after shifting, which can widen it)
+            uint16_t half = (uint32_t)(width / 2 + 16) * units / 1000;
+            GBS::VDS_DIS_HB_SP::write(centre - half);
+            GBS::VDS_DIS_HB_ST::write(centre + half);
+        }
+        return;
+    }
+    uint16_t width = rto->presetID == 0x04 ? (uint32_t)picture * 22 / 15 : picture * 4 / 3;
+    uint32_t h1 = (k * hActive / 800 + picture / 2) / picture;
+    if (width > outWidth) {
+        h1 = h1 * width / outWidth;
+        width = outWidth;
+    }
+    if (h1 > 1023) {
+        h1 = 1023;
+    }
+    uint16_t h0 = GBS::VDS_HSCALE_BYPS::read() ? 1024 : GBS::VDS_HSCALE::read();
+    if (h1 != h0) {
+        int32_t rst = GBS::VDS_HSYNC_RST::read();
+        int32_t sp = GBS::VDS_HB_SP::read();
+        int32_t span = ((int32_t)GBS::VDS_HB_ST::read() - sp + rst) % rst;
+        sp = (sp + (int32_t)619520 * ((int32_t)h1 - h0) / ((int32_t)h0 * (int32_t)h1) + rst) % rst;
+        span = span * h0 / h1;
+        GBS::VDS_HSCALE_BYPS::write(0);
+        GBS::VDS_HSCALE::write(h1);
+        GBS::VDS_HB_SP::write(sp);
+        GBS::VDS_HB_ST::write((sp + span) % rst);
+    }
+    int16_t shift = (int32_t)offset * lineUnits / 1000 * 512 / (int32_t)h1;
+    shiftHorizontal(abs(shift), shift < 0);
+    if (width + 16 < outWidth) {
+        // a few pixels of slack keep sources that sit slightly off-centre whole
+        uint16_t half = (uint32_t)(width / 2 + 16) * units / 1000;
+        GBS::VDS_DIS_HB_SP::write(centre - half);
+        GBS::VDS_DIS_HB_ST::write(centre + half);
+    }
+    SerialM.printf("width %u, hscale %u\n", width, (uint16_t)h1);
+}
+
+// Lines a picture scaled to fill the output gets. At 1920x1080 that is no more than the height
+// whose 4:3 width the line's samples give (960 lines for VGA's 80% active), see
+// setRgbhvUpscaleWidth(). Full Height still fills the height (the picture is then narrower).
+uint16_t rgbhvFillLines(uint16_t window, uint16_t hActive)
+{
+    if (rto->presetID == 0x05 && integerHeightActive()) {
+        uint16_t cap = (uint32_t)1200 * hActive / 1000;
+        return window < cap ? window : cap;
+    }
+    return window;
+}
+
 bool setRgbhvUpscaleGeometry()
 {
     const RgbhvOutputArea *area = nullptr;
@@ -1404,7 +1525,7 @@ bool setRgbhvUpscaleGeometry()
     int8_t known = findRgbhvSourceTiming(lines, rate, GBS::STATUS_SYNC_PROC_VSPOL::read());
     // unknown timings: VESA-like proportions (about 92% of the lines active, starting 6.5% of the
     // frame after VSync), which also fits the 24 kHz (~400 line) class
-    RgbhvSourceTiming t = {lines, 0, -1, (uint16_t)((lines * 92 + 50) / 100), (uint8_t)((lines * 13 + 100) / 200), 580};
+    RgbhvSourceTiming t = {lines, 0, -1, (uint16_t)((lines * 92 + 50) / 100), (uint8_t)((lines * 13 + 100) / 200), 580, 800};
     if (t.activeLines > 480 && lines < 540) {
         t.activeLines = 480;
     }
@@ -1440,7 +1561,8 @@ bool setRgbhvUpscaleGeometry()
         GBS::VDS_VSCALE_BYPS::write(1);
         picture = active;
     } else {
-        uint32_t vscale = ((uint32_t)active * 1024 + window - 1) / window;
+        uint16_t fill = rgbhvFillLines(window, t.hActive);
+        uint32_t vscale = ((uint32_t)active * 1024 + fill - 1) / fill;
         if (vscale > 1023) {
             vscale = 1023;
         }
@@ -1466,9 +1588,16 @@ bool setRgbhvUpscaleGeometry()
     SerialM.printf("source %u lines %.1f Hz: %u active, scale %s\n", lines, rate, active,
                    factor == 2 ? "2x" : (factor == 1 ? "1x" : "fill"));
 
-    // the horizontal shifts were measured with VESA 640x480@60 (centre 0.58 of the line)
-    int16_t extra = ((int32_t)(580 - (int16_t)t.hCentre) * GBS::VDS_HSYNC_RST::read()) / 1000;
-    setRgbhvUpscaleHPosition(extra);
+    // the horizontal shifts were measured with VESA 640x480@60, centred 0.46 of the line after the
+    // end of HSync (0.58 after its start): the input formatter's line starts where HSync ends, so
+    // the source's own sync width counts
+    uint16_t ht = GBS::STATUS_SYNC_PROC_HTOTAL::read(), hs = GBS::STATUS_SYNC_PROC_HLOW_LEN::read();
+    if (hs > ht / 2) {
+        hs = ht - hs; // the other polarity
+    }
+    int16_t hsWidth = (ht > 0 && hs < ht) ? (int32_t)hs * 1000 / ht : 120;
+    setRgbhvUpscaleHPosition(0);
+    setRgbhvUpscaleWidth(picture, t.hActive, 460 - ((int16_t)t.hCentre - hsWidth));
     return true;
 }
 
