@@ -4094,8 +4094,10 @@ static const Rgb15kPlacement pal15kPlacements[] = {
 // is 5x (1200 lines, the picture is taller than the screen).
 static const Rgb15kPlacement ntsc15kPlacements[] = {
     {0x01, -23, 0, 0, 4, 0, 0, {0, 0, 0, 0, 458, 2490, 0, 0}}, // 1280x960
-    {0x03, -12, 26, 720, 3, 0, 12, {0, 709, 0, 0, 533, 1954, 646, 2060}}, // 1280x720
-    {0x04, -14, 0, 0, 2, 0, 0, {0, 0, 0, 0, 379, 2387, 0, 0}}, // 720x480
+    // 1280x720 and 720x480: the display window starts after the first few pixels of the line,
+    // where an NTSC Amiga's alternate long and short lines make every other line dark
+    {0x03, -12, 26, 720, 3, 0, 12, {0, 709, 0, 0, 533, 1954, 668, 2060}}, // 1280x720
+    {0x04, -14, 0, 0, 2, 0, 0, {0, 0, 0, 0, 379, 2387, 524, 2490}}, // 720x480
     // 1920x1080: 5x makes it PAL's size. VDS_HSCALE garbles below ~730 and the line doubler holds
     // 1024 samples: at this ADC rate (2700) the widening stays above that and the samples just
     // span the screen. The line start puts both ends of the line doubler off the screen (a later
