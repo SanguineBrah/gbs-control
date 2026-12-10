@@ -1359,7 +1359,10 @@ void applyRgbhvUpscalePreset(uint8_t baseMode)
         // info: actually the position needs to be adjusted based on hor. freq or "h:" value (todo!)
         GBS::IF_HB_ST2::write(0x08);  // patches
         GBS::IF_HB_SP2::write(0x68);  // image
-        GBS::IF_HBIN_SP::write(0x50); // position
+        // the input formatter blanks its line input from IF_HBIN_ST (0x20) to here. At 0x50 that
+        // took the first 14 pixels of IBM EGA's 640x350 (a 24-dot back porch after HSync); it
+        // doesn't move the picture
+        GBS::IF_HBIN_SP::write(0x28);
         if (rto->presetID == 0x05) {
             // the 1080p preset samples 2558 per line: a VGA line's active 80% then runs past the
             // capture (the right edge was cut) and comes out 10% wider than 4:3. Sample like the
