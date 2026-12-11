@@ -1257,6 +1257,9 @@ void updateLineFilter();
 
 // base preset family (videoStandardInput 1-4) of the active RGB/HV upscale; mode 14 hides it
 uint8_t rgbhvUpscaleBase = 0;
+// the source's base family (1-4), also while a saved preset (14) is loaded: the source rate check
+// compares against it
+uint8_t rgbhvUpscaleFamily = 0;
 bool rgbhvUpscaleLoading = false; // applyPresets() for an RGB/HV upscale is running
 // output lines per source line while a PAL 15 kHz placement (not the BBC's) is active, else 0
 static uint8_t rgb15kLineStep = 0;
@@ -8104,10 +8107,11 @@ void runSyncWatcher()
                     // one, loading falls back to the default 960p preset, and mode 14 would skip the
                     // per-source setup in doPostPresetLoadSteps() (PLLAD post divider, oversampling),
                     // leaving the PLL unable to lock on a 31 kHz source: the picture is shredded.
+                    rgbhvUpscaleFamily = rgbhvUpscaleBaseMode(sourceLines, sourceRate);
                     if (uopt->presetPreference == 2 && vgaUpscalePresetExists()) {
                         rto->videoStandardInput = 14;
                     } else {
-                        rto->videoStandardInput = rgbhvUpscaleBaseMode(sourceLines, sourceRate);
+                        rto->videoStandardInput = rgbhvUpscaleFamily;
                     }
 
                     activePresetLineCount = sourceLines;
@@ -8117,7 +8121,6 @@ void runSyncWatcher()
             }
             // if currently in scaling RGB/HV, check for "SD" < > "EDTV" style source changes
             else if ((sourceLines <= 535 && sourceLines != 0) && rto->videoStandardInput == 14) {
-                // todo: custom presets?
                 // Re-select the base preset when the source moves to another line-count class
                 // (15 kHz 240p-like, 15 kHz 288p-like, progressive), and set it up again when a
                 // progressive source changes its timing without losing sync (a PC going from
@@ -8137,7 +8140,7 @@ void runSyncWatcher()
                 if (progressive && !timingChanged && millis() - lastRateCheck > 3000) {
                     lastRateCheck = millis();
                     float rate = rgbhvSourceFieldRate();
-                    if (rate > 0.0f && rgbhvUpscaleBaseMode(sourceLines, rate) != rgbhvUpscaleBase) {
+                    if (rate > 0.0f && rgbhvUpscaleBaseMode(sourceLines, rate) != rgbhvUpscaleFamily) {
                         if (++rateMismatches >= 2) {
                             rateMismatches = 0;
                             timingChanged = true;
@@ -8174,7 +8177,9 @@ void runSyncWatcher()
                         }
                         activePresetLineCount = sourceLines;
                         activePresetVsyncPositive = vsyncPositive;
-                        applyRgbhvUpscalePreset(baseMode);
+                        rgbhvUpscaleFamily = baseMode;
+                        // the user's saved RGB/HV preset, as on first detection
+                        applyRgbhvUpscalePreset(uopt->presetPreference == 2 && vgaUpscalePresetExists() ? 14 : baseMode);
                     }
                 }
             }
