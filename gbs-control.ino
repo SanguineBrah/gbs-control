@@ -1542,16 +1542,16 @@ static const RgbhvOutputArea rgbhvOutputAreas[] = {
     {0x15, 42, 1080, 25, 12, 6},  // 1920x1080 50 Hz
 };
 
-// Display window from a picture's first pixel (VDS units) and width (output pixels): 4 pixels of
-// slack on the left, rightSlack on the right (pictures come out up to 2% wider than the model: IBM
-// EGA and every source at 720x480 lost their right border). It starts within the preset's window
+// Display window from a picture's first pixel (VDS units) and width (output pixels): leftSlack
+// pixels of slack on the left, rightSlack on the right (pictures come out up to 2% wider than the
+// model: IBM EGA lost its right border). It starts within the preset's window
 // and ends within it, or with beyondPreset, for a picture wider than that (EGA filling 1920x1080 is
 // 1382 pixels wide, the preset's window 1280), before the output's HSync. Elsewhere the presets'
 // memory read can run past a line's data, and the window keeps that out.
 void closeRgbhvUpscaleWindow(int32_t left, uint16_t width, uint16_t units, int32_t windowStart, int32_t windowEnd,
-                             int32_t rightSlack, bool beyondPreset)
+                             int32_t rightSlack, bool beyondPreset, int32_t leftSlack = 4)
 {
-    int32_t slack = 4 * (int32_t)units / 1000;
+    int32_t slack = leftSlack * (int32_t)units / 1000;
     int32_t start = left - slack, end = left + ((int32_t)width + rightSlack) * units / 1000;
     if (end > windowEnd && !beyondPreset) {
         end = windowEnd;
@@ -1587,7 +1587,7 @@ void closeRgbhvUpscaleWindow(int32_t left, uint16_t width, uint16_t units, int32
 // memory read start plus the source's back porch at the final scale), so it doesn't depend on how
 // well the picture is centred: before the line's first sample the read shows the previous line.
 // Pictures whose active part is more of the line than VGA's 80% come out wider than the width
-// model at 1280x720, 720x480 and 1920x1080, about 1% for IBM EGA's 86%; VGA-class ones match
+// model at 1280x720 and 1920x1080, about 1% for IBM EGA's 86%; VGA-class ones match
 // it, and the memory's leftovers start a few pixels after their end. Extra right-hand slack for
 // the display window, in output pixels.
 int32_t rgbhvWideExtra(uint16_t width, uint16_t hActive)
@@ -1613,7 +1613,9 @@ void setRgbhvUpscaleWidth(uint16_t picture, uint16_t hActive, int16_t offset)
             k = 491520, outWidth = 1280, units = 1456, dataStart = 38, lineUnits = 2330;
             break;
         case 0x04: // 720x480: 4:3 is 704 pixels (the preset's 512 made 640x480 13% narrower)
-            k = 219360, outWidth = 720, units = 2999, dataStart = -7, lineUnits = 2250;
+            // dataStart was -7, measured with a capture card that saw 640 of the 720 pixels: the
+            // window opened 16 pixels before the picture (EGA showed the previous line there)
+            k = 219360, outWidth = 720, units = 2999, dataStart = 41, lineUnits = 2250;
             break;
         case 0x05: // 1920x1080
             k = 0, outWidth = 1920, units = 725, dataStart = 42, lineUnits = 2328;
@@ -1646,6 +1648,13 @@ void setRgbhvUpscaleWidth(uint16_t picture, uint16_t hActive, int16_t offset)
         // the 1280x960 50 Hz preset's window is 1234 of the 1280 pixels: open it, clear of HSync
         GBS::VDS_DIS_HB_SP::write(470);
         GBS::VDS_DIS_HB_ST::write(2140);
+    } else if (rto->presetID == 0x04) {
+        // the 720x480 preset's window is 660 of CEA's 720 active pixels (510 to 2490): VGA's 704
+        // pixel picture, centred on them, lost both borders. Open it from the first active pixel (122
+        // after the HSync's leading edge, as a capture card samples it) to 828: a window ending
+        // later than 2550 no longer closes (the memory's leftovers showed up to HSync)
+        GBS::VDS_DIS_HB_SP::write(433);
+        GBS::VDS_DIS_HB_ST::write(2550);
     }
     // the preset's window (shifting can widen it) bounds the closed one
     int32_t windowStart = GBS::VDS_DIS_HB_SP::read(), windowEnd = GBS::VDS_DIS_HB_ST::read();
@@ -1677,7 +1686,8 @@ void setRgbhvUpscaleWidth(uint16_t picture, uint16_t hActive, int16_t offset)
         // the memory read can't end sooner here (an earlier end shreds the picture): the display
         // window alone closes on the picture
         int32_t left = GBS::VDS_HB_SP::read() + dataStart + backPorch * scaled / 1000;
-        closeRgbhvUpscaleWindow(left, width, units, windowStart, windowEnd, 16 + rgbhvWideExtra(width, hActive), true);
+        closeRgbhvUpscaleWindow(left, width, units, windowStart, windowEnd, 16 + rgbhvWideExtra(width, hActive), true,
+                                backPorch < 40 ? 2 : 4); // 1 pixel would be no unit here
         return;
     }
     uint16_t width = rto->presetID == 0x04 ? (uint32_t)picture * 22 / 15 : picture * 4 / 3;
@@ -1705,6 +1715,25 @@ void setRgbhvUpscaleWidth(uint16_t picture, uint16_t hActive, int16_t offset)
     int16_t shift = (int32_t)offset * lineUnits / 1000 * 512 / (int32_t)h1;
     shiftHorizontal(abs(shift), shift < 0);
     int32_t left = GBS::VDS_HB_SP::read() + dataStart + backPorch * lineUnits / 1000 * 512 / (int32_t)h1;
+    // A picture that starts on the line's first captured sample (IBM EGA: a 3.3% back porch, the
+    // capture starts about 3% after HSync) has nothing but the previous line before it in memory: the
+    // window's slack showed that as 2-20 pixel stubs left of the picture on the rows below EGA's
+    // horizontal lines. Such pictures get a pixel of slack. At 1280x960 and 1280x1024 the scale also
+    // moves a picture's start about a point 25 units into the line, which the model above (exact
+    // at scale 512, VGA's) doesn't: EGA at scale 755 started 8 units later than it says
+    bool shortPorch = backPorch < 40;
+    if (shortPorch && (rto->presetID == 0x01 || rto->presetID == 0x02)) {
+        left += 25 - 25 * 512 / (int32_t)h1;
+    }
+    if (rto->presetID == 0x04) {
+        // a picture that would end past the window's last pixel moves left (VGA's, centred on CEA's
+        // 720 pixels, by 6). Pictures come out 0.6% narrower than the model here (VGA 700 of 704)
+        int32_t over = left + ((int32_t)width * 994 / 1000 + 5) * units / 1000 - (int32_t)windowEnd;
+        if (over > 0) {
+            shiftHorizontal(over, true);
+            left -= over;
+        }
+    }
     // at 1280x960 and 1280x1024 the picture comes out 2.4% narrower than k aims for (VGA 1247 of
     // 1280 pixels, EGA 911 of 933), and the memory shows leftovers 15 pixels after its end
     bool tall = rto->presetID == 0x01 || rto->presetID == 0x02;
@@ -1721,9 +1750,14 @@ void setRgbhvUpscaleWidth(uint16_t picture, uint16_t hActive, int16_t offset)
             GBS::VDS_HB_ST::write((sp + need) % rst);
         }
     }
-    // 1280x720 lost the last pixels to the window (at 50 Hz 3, VGA 640x480 at 60 Hz its right border)
-    int32_t rightSlack = tall ? 10 : (rto->presetID == 0x04 ? 16 : (rto->presetID == 0x13 || rto->presetID == 0x03 ? 10 : 4)) + rgbhvWideExtra(shown, hActive);
-    closeRgbhvUpscaleWindow(left, shown, units, windowStart, windowEnd, rightSlack, false);
+    // 1280x720 lost the last pixels to the window (at 50 Hz 3, VGA 640x480 at 60 Hz its right border).
+    // At 720x480 pictures end up to 1.4% short of the model (VGA 700 of 704, EGA 510 of 513, 512x384
+    // 555 of 563): no slack (with EGA's 9 pixels the memory's leftovers showed after its border)
+    int32_t rightSlack = tall ? 10 : (rto->presetID == 0x13 || rto->presetID == 0x03 ? 10 : 4) + rgbhvWideExtra(shown, hActive);
+    if (rto->presetID == 0x04) {
+        rightSlack = 0;
+    }
+    closeRgbhvUpscaleWindow(left, shown, units, windowStart, windowEnd, rightSlack, false, shortPorch ? 1 : 4);
     SerialM.printf("width %u, hscale %u\n", width, (uint16_t)h1);
 }
 
