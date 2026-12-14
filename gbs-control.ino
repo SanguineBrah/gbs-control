@@ -4407,19 +4407,25 @@ struct BbcMicroPlacement {
     uint8_t visibleStart;  // first active line of the output standard (VDS line counter)
     uint16_t visibleLines;
     uint8_t scale;         // output lines per source line
+    uint16_t vscale;       // VDS_VSCALE (0: the preset's)
     uint8_t ifBlankStop;   // IF_VB_SP (0: the preset's), where the input formatter starts the frame
     HorizontalPlacement h;
 };
 static const BbcMicroPlacement bbcMicroPlacements[] = {
     // 1280x1024: fills the height exactly
-    {0x12, 18, 42, 1024, 4, 42, 2568, 0, 0, 0, 130, 1982, 477, 1949},
+    {0x12, 18, 42, 1024, 4, 0, 42, 2568, 0, 0, 0, 130, 1982, 477, 1949},
+    // 1280x960 50 Hz (Match Preset off): 3x (the preset's scale is 3.5x), the TV shape as at
+    // 1280x1024 by VDS_HSCALE, graphics modes centred, the display window closed on the picture
+    // (memory leftovers showed right of it and above and below) but for mode 7, which starts
+    // ~1.3 us later. Measured on HDMI (VC9900): its first line is line 40
+    {0x11, 96, 40, 960, 3, 683, 28, 0, 689, 119, 0, 436, 2087, 769, 1904},
     // 1280x720 (integer height: 1x of the line-doubled source)
-    {0x13, 28, 26, 720, 2, 0, 2048, 1023, 0, 0, 496, 1500, 670, 1386},
+    {0x13, 28, 26, 720, 2, 0, 0, 2048, 1023, 0, 0, 496, 1500, 670, 1386},
     // 768x576 (VSync starts on line 5)
-    {0x14, 74, 49, 576, 2, 0, 2586, 0, 0, 1260, 299, 2516, 668, 2377},
+    {0x14, 74, 49, 576, 2, 0, 0, 2586, 0, 0, 1260, 299, 2516, 668, 2377},
     // 1920x1080: the input formatter starts early (a later start, with the scale-down, puts data
     // of the neighbouring line into the last 2 us of the picture)
-    {0x15, 45, 42, 1080, 4, 0, 2048, 1023, 40, 1010, 48, 1250, 327, 995},
+    {0x15, 45, 42, 1080, 4, 0, 0, 2048, 1023, 40, 1010, 48, 1250, 327, 995},
 };
 
 // the horizontal placement whose sampling this preset load uses, else nullptr
@@ -4556,6 +4562,10 @@ void applyBbcMicroPlacement()
     {
         const BbcMicroPlacement &p = *pp;
         applyHorizontalPlacement();
+        if (p.vscale) {
+            GBS::VDS_VSCALE_BYPS::write(0);
+            GBS::VDS_VSCALE::write(p.vscale);
+        }
         if (p.ifBlankStop) {
             GBS::IF_VB_SP::write(p.ifBlankStop);
             GBS::IF_VB_ST::write(p.ifBlankStop - 2);
